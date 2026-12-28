@@ -6,6 +6,11 @@ const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
 const Store = require('electron-store');
+const { watchLiveChat } = require('./youtubeLiveChat');
+const { watchKickChat } = require('./kickLiveChat');
+const { computeFittedRects, assignSavedRects } = require('./layoutArrange');
+const { createCommentFlowWindow } = require('./commentFlowWindow');
+const { claimDrops, closeDropsClaimWindows } = require('./dropsClaim');
 const { autoUpdater } = require('electron-updater');
 
 // GitHub Releases（mumeinoapp/multicastdeck）を参照するアップデート確認機能。
@@ -174,6 +179,14 @@ const store = new Store({
     // 非表示にする」トグルの状態。ONの場合、配信一覧から「＋追加」した配信（Twitchのみ対象。
     // YouTube/Kickはもともと常時チャット非表示のため対象外）はチャット非表示の状態で追加される。
     streamCheckAddWithChatHiddenDefault: false,
+    // 自動整列: 保存したプリセット [{ name, items: [{ channel, rect, chatHidden }] }]
+    layoutPresets: [],
+    // 自動整列「以前の配置」: タイル枚数ごとに、最後に手で動かした配置 { [枚数]: [{ channel, rect }] }
+    layoutMemory: {},
+    // コメント流し。hidden=流さない配信、mode='tile'（各配信の上）|'all'（配信領域全体）
+    commentFlow: { enabled: false, hidden: {}, mode: 'tile', area: 1, duration: 7, size: 28, opacity: 100 },
+    // 完了したドロップ/報酬の自動受け取り
+    dropsAutoClaim: { twitch: false, kick: false },
   },
 });
 
@@ -197,6 +210,33 @@ let chatSettingsWindow = null;
 // 「バージョン」メニューの表示状態。{ status: 'idle'|'checking'|'available'|
 // 'not-available'|'downloading'|'downloaded'|'error', version?, percent? }
 let updaterState = { status: 'idle' };
+
+const commentFlow = createCommentFlowWindow({
+  getMainWindow: () => mainWindow,
+  getLayout: () => getCommentFlowLayout(),
+  getConfig: () => store.get('commentFlow'),
+});
+
+/** コメントを流してよい状態なら、流す位置（画面座標）と配信ごとの矩形を返す */
+function getCommentFlowLayout() {
+  if (contentViewsHiddenForOverlay || overlayPanelOpenId || dropsView || kickDropsView || accountLoginView) return null;
+  if (twitchAuthView && twitchAuthHostWindow === mainWindow) return null;
+  if (!streamViews.size) return null;
+  const content = mainWindow.getContentBounds();
+  const bounds = {
+    x: content.x,
+    y: content.y + HEADER_HEIGHT,
+    width: getUsableContentWidth(),
+    height: content.height - HEADER_HEIGHT,
+  };
+  const regions = {};
+  streamViews.forEach((entry, channel) => {
+    if (!isViewAttached(entry.streamView)) return;
+    const b = entry.streamView.getBounds();
+    regions[channel] = { x: b.x, y: b.y - HEADER_HEIGHT, width: b.width, height: b.height };
+  });
+  return { bounds, regions };
+}
 
 /** 「バージョン」メニュー内「アップデートを確認」クリック時の共通処理。 */
 function manualCheckForUpdates() {
@@ -260,7 +300,6 @@ const MIN_TILE_HEIGHT = 180;
  */
 const TILE_INFO_BAR_HEIGHT = 26;
 const TILE_DRAG_PRELOAD = path.join(__dirname, 'tileInteractionPreload.js');
-const YOUTUBE_CHAT_SCRAPER_PRELOAD = path.join(__dirname, 'youtubeChatScraperPreload.js');
 
 /**
  * マルチプラットフォーム対応（方式B: 専用ログイン + セッション連携）の設定。
@@ -392,6 +431,7 @@ function getPanelRightOffset(id) {
 }
 
 function recalcSidePanels() {
+  commentFlow.scheduleSync();
   activeSidePanelWidth = openPanels.reduce((sum, p) => sum + p.width, 0);
   relayoutStreamViews();
   relayoutChatIntegrationTabView();
@@ -543,6 +583,7 @@ function notifyOverlayPanelChanged() {
  * helpTab/helpAnchor等をロードURLのクエリにそのまま追加で乗せる（overlay-panel.js側で読む）。
  */
 function openOverlayPanel(panelId, extraQuery) {
+  commentFlow.scheduleSync();
   if (!mainWindow) return;
   const view = ensureOverlayPanelView();
   if (!isViewAttached(view)) {
@@ -573,6 +614,7 @@ function openOverlayPanel(panelId, extraQuery) {
 }
 
 function closeOverlayPanel() {
+  commentFlow.scheduleSync();
   if (!overlayPanelView || !overlayPanelOpenId) return;
   const view = overlayPanelView;
   try {
@@ -633,7 +675,6 @@ function showChatIntegrationTab(channelName) {
   if (!mainWindow) return;
   const entry = streamViews.get(channelName);
   const platform = entry?.platform || 'twitch';
-  const parent = store.get('parentDomain');
 
   // 別プラットフォームのタブから切り替わる場合は、そちらのBrowserViewを一旦外す
   // （同時に2つ表示したままだと重なってしまうため）。
@@ -661,42 +702,21 @@ function showChatIntegrationTab(channelName) {
   // 見た目に反映されない」という実機報告につながっていた。
   chatIntegrationLoadedChannel[platform] = channelName;
 
-  if (platform === 'youtube') {
-    // YouTube公式のライブチャット埋め込み（Twitchのparentと同様、embed_domainでドメインを指定する）。
-    // 動画ID（現在配信中の動画）がまだ解決できていない場合は表示できない旨を伝える。
-    const videoId = entry?.youtubeVideoId;
-    if (!videoId) {
-      view.webContents.loadURL('about:blank').catch(() => {});
-      notifyRenderer('channel:load-error', {
-        channel: channelName,
-        target: 'chat',
-        message: '配信中の動画がまだ確認できていないため、チャットを表示できません',
-      });
-    } else {
-      view.webContents
-        .loadURL(`https://www.youtube.com/live_chat?v=${encodeURIComponent(videoId)}&embed_domain=${encodeURIComponent(parent)}`)
-        .catch((err) => {
-          if (isBenignNavigationError(err)) return;
-          notifyRenderer('channel:load-error', { channel: channelName, target: 'chat', message: String(err) });
-        });
-    }
-  } else if (platform === 'kick') {
-    // Kickには「チャット埋め込み専用URL」の公式ドキュメントが無いため、視聴者向けチャットページ
-    // （kick.com/{username}/chatroom）自体をそのまま読み込む。OBSのブラウザソース等でも実際に
-    // 使われている方法。persist:kickパーティションでロード済みならログイン状態も引き継がれる。
-    view.webContents
-      .loadURL(KICK_CHATROOM_URL(channelName))
-      .catch((err) => {
-        if (isBenignNavigationError(err)) return;
-        notifyRenderer('channel:load-error', { channel: channelName, target: 'chat', message: String(err) });
-      });
+  // 送信用の読み込み（ensureChatSendViewLoaded）と同じURLを使う
+  const url = chatPageUrl(platform, channelName);
+  if (!url) {
+    delete chatIntegrationLoadedChannel[platform];
+    view.webContents.loadURL('about:blank').catch(() => {});
+    notifyRenderer('channel:load-error', {
+      channel: channelName,
+      target: 'chat',
+      message: '配信中の動画がまだ確認できていないため、チャットを表示できません',
+    });
   } else {
-    view.webContents
-      .loadURL(`https://www.twitch.tv/embed/${encodeURIComponent(channelName)}/chat?parent=${parent}&darkpopout`)
-      .catch((err) => {
-        if (isBenignNavigationError(err)) return;
-        notifyRenderer('channel:load-error', { channel: channelName, target: 'chat', message: String(err) });
-      });
+    view.webContents.loadURL(url).catch((err) => {
+      if (isBenignNavigationError(err)) return;
+      notifyRenderer('channel:load-error', { channel: channelName, target: 'chat', message: String(err) });
+    });
   }
   relayoutChatIntegrationTabView();
 }
@@ -732,87 +752,59 @@ function hideChatIntegrationTab() {
   chatIntegrationActivePlatform = null;
 }
 
-// ---- 時系列統合モードからのチャット送信 ----
-// 時系列統合モードの読み取りは匿名（justinfan/裏読み込み）接続のため送信ができない。
-// 送信時だけ、プラットフォーム毎に使い回しているチャット埋め込み用BrowserView
-// （chatIntegrationTabViews、ログイン中セッションのCookieを引き継いでいる）に対象チャンネルの
-// チャットページを読み込ませ、公式サイトの入力欄にexecuteJavaScriptでテキストを流し込んで送信する
-// （非公式のDOM操作。Twitch/YouTube側のUI変更で効かなくなる可能性がある）。
+// ---- 全タブ統合からのチャット送信 ----
+// 全タブ統合の読み取りは匿名接続のため送信ができない。送信時だけ、プラットフォーム毎に使い回して
+// いるチャット用BrowserView（chatIntegrationTabViews、ログイン中のCookieを引き継ぐ）に対象
+// チャンネルのチャットページを読み込み、入力欄へ文字を入れて送信する（非公式のDOM操作。
+// 各サイトのUI変更で効かなくなる可能性がある）。
+// 入力欄が使えるようになるまで待ち、送信後に入力欄が空になったことを確認できた場合だけ成功とする。
 const chatIntegrationLoadedChannel = {}; // { [platform]: channelName } 各プラットフォーム用ビューが今どのチャンネルを表示しているか
 
-async function ensureChatSendViewLoaded(platform, channelName) {
-  const view = getChatIntegrationTabView(platform);
-  if (chatIntegrationLoadedChannel[platform] === channelName) return view;
+function chatPageUrl(platform, channelName) {
   const parent = store.get('parentDomain');
   if (platform === 'youtube') {
-    const entry = streamViews.get(channelName);
-    const videoId = entry?.youtubeVideoId;
-    if (!videoId) throw new Error('配信中の動画がまだ確認できていないため送信できません');
-    await view.webContents.loadURL(
-      `https://www.youtube.com/live_chat?v=${encodeURIComponent(videoId)}&embed_domain=${encodeURIComponent(parent)}`
-    );
-  } else if (platform === 'kick') {
-    await view.webContents.loadURL(KICK_CHATROOM_URL(channelName));
-  } else {
-    await view.webContents.loadURL(
-      `https://www.twitch.tv/embed/${encodeURIComponent(channelName)}/chat?parent=${parent}&darkpopout`
-    );
+    const videoId = streamViews.get(channelName)?.youtubeVideoId;
+    if (!videoId) return null;
+    return `https://www.youtube.com/live_chat?v=${encodeURIComponent(videoId)}&is_popout=1`;
+  }
+  if (platform === 'kick') return KICK_CHATROOM_URL(channelName);
+  return `https://www.twitch.tv/embed/${encodeURIComponent(channelName)}/chat?parent=${parent}&darkpopout`;
+}
+
+async function ensureChatSendViewLoaded(platform, channelName, { force = false } = {}) {
+  const view = getChatIntegrationTabView(platform);
+  if (!force && chatIntegrationLoadedChannel[platform] === channelName) return view;
+  const url = chatPageUrl(platform, channelName);
+  if (!url) throw new Error('配信中の動画がまだ確認できていないため送信できません');
+  delete chatIntegrationLoadedChannel[platform];
+  try {
+    await view.webContents.loadURL(url);
+  } catch (err) {
+    if (!isBenignNavigationError(err)) throw err;
   }
   chatIntegrationLoadedChannel[platform] = channelName;
-  // チャット欄が実際に操作可能になるまで少し時間がかかるため待つ
-  await new Promise((resolve) => setTimeout(resolve, 1500));
   return view;
 }
 
-/**
- * チャット送信/挿入操作の対象となるBrowserViewを返す。
- *
- * 以前はTwitchだけ配信タイル自体のチャットBrowserView（entry.chatView）を直接操作していたが、
- * これだと（1）タイル側チャットは編集・削除ができず使い勝手が悪い、（2）チャットを非表示に
- * しているとビューがウィンドウに一度もattachされておらずfocus/execCommandが黙って効かない、
- * という2つの問題があった。ユーザーからも「スタンプも文字もチャット統合の方から挿入・入力
- * できるようにしてほしい」という要望があったため、Twitch・YouTubeどちらも一貫して
- * 「チャット統合パネル」用の共用ビュー（chatIntegrationTabViews、showChatIntegrationTabで
- * 画面に表示されるものと同じ実体）を対象にするよう統一した。挿入・送信した内容は
- * チャット統合パネルの中でそのまま見え、ユーザー自身が続けて編集・削除もできる。
- */
-async function getChatTargetView(channelName) {
+/** チャット送信/挿入操作の対象となるBrowserView（チャット統合パネルと共用） */
+async function getChatTargetView(channelName, options) {
   const entry = streamViews.get(channelName);
   if (!entry) throw new Error('チャンネルが見つかりません');
-  const platform = entry.platform || 'twitch';
-  return ensureChatSendViewLoaded(platform, channelName);
+  return ensureChatSendViewLoaded(entry.platform || 'twitch', channelName, options);
 }
 
 /**
- * チャット統合パネル用のビューは、そのチャンネルのタブが実際に開かれている時しかウィンドウに
- * addBrowserViewされていない。この状態だとページ内のcontenteditableへのfocus()やexecCommandが
- * ブラウザ内部的に「画面に出ていない要素」として黙って効かないことがあり、「エラーは出ないのに
- * 実際には挿入・送信されない」という実機報告の主因になっていた。
- * そのため、現在ウィンドウに付いていない場合は画面外（負の座標）に一時的にattachしてから操作し、
- * 終わったら元の状態（タブが開かれていなければ再度外す）に戻す。
- *
- * さらに、タブが既に開いていて画面に見えている場合でも実際には反映されない実機報告があった。
- * 原因は、ページ内から input.focus() を呼んでもそれは「そのページの中でのDOMフォーカス」でしか
- * なく、直前にスタンプパネル等（メインウィンドウ側のHTMLオーバーレイ）を操作していると、
- * Electron/OSレベルでのフォーカスはそちらに残ったままになる。この状態だとexecCommandがエラー
- * 無く黙って何もしないことがある。そのため、操作前に明示的に対象のBrowserViewを最前面へ出し
- * （setTopBrowserView）、webContents.focus()でOS/Electronレベルのフォーカスも対象へ移してから
- * スクリプトを実行し、終わったらメインウィンドウ側へフォーカスを戻す。
+ * 画面に出ていないビューはfocusや文字入力が黙って効かないため、操作の間だけウィンドウに付ける。
+ * ページ側のレイアウトが崩れないようチャット欄らしい大きさを与え、右下の隅に2pxだけ掛かる
+ * 位置へ置く（完全に画面外だとChromiumが非表示扱いにする）。
  */
 async function withAttachedForAutomation(view, fn) {
   const wasAttached = isViewAttached(view);
   if (!wasAttached && mainWindow) {
     mainWindow.addBrowserView(view);
-    // 以前はウィンドウ座標の外（マイナス座標）に配置していたが、Chromiumはウィンドウの
-    // 可視範囲から完全に外れたビューを「非表示（occluded）」として扱い、document.hidden が
-    // trueになる等でキー入力の処理が抑制されることがあると分かった（時系列統合モードでの
-    // Twitch送信・挿入だけ反映されない問題の一因と考えられる）。そのため、ウィンドウの
-    // 実際の可視範囲内（右下の隅、2x2px）に配置することで「可視」扱いにしつつ、
-    // サイズを最小限にして見た目への影響を抑える。
     const { width, height } = mainWindow.getContentBounds();
-    view.setBounds({ x: Math.max(0, width - 2), y: Math.max(0, height - 2), width: 2, height: 2 });
-    // 追加直後は描画・フォーカス周りが安定していないことがあるため一呼吸置く
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    view.setBounds({ x: Math.max(0, width - 2), y: Math.max(0, height - 2), width: 340, height: 600 });
+    await sleep(150);
   }
   if (mainWindow && typeof mainWindow.setTopBrowserView === 'function') {
     try {
@@ -822,8 +814,7 @@ async function withAttachedForAutomation(view, fn) {
     }
   }
   view.webContents.focus();
-  // フォーカス移動が実際にページ内へ反映されるまでの猶予
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await sleep(50);
   try {
     return await fn();
   } finally {
@@ -842,130 +833,145 @@ async function withAttachedForAutomation(view, fn) {
   }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// プラットフォームごとの入力欄・送信ボタン（上から順に試す）
+const CHAT_DOM = {
+  twitch: {
+    inputs: ['[data-a-target="chat-input"][contenteditable="true"]', 'textarea[data-a-target="chat-input"]', '[contenteditable="true"][role="textbox"]'],
+    buttons: ['button[data-a-target="chat-send-button"]'],
+  },
+  youtube: {
+    inputs: ['yt-live-chat-message-input-renderer div#input[contenteditable]', 'div#input[contenteditable="true"]'],
+    buttons: ['yt-live-chat-message-input-renderer #send-button button'],
+  },
+  kick: {
+    inputs: ['[data-testid="chat-input"][contenteditable="true"]', '[contenteditable="true"][role="textbox"]', '[contenteditable="true"]', 'textarea'],
+    buttons: ['#send-message-button', '[data-testid="send-message-button"]', 'button[aria-label="Send message"]'],
+  },
+};
+
+/** ページ内で入力欄を探してfocusする。'ready' | 'rules'（チャットルール未同意） | 'no-input' */
+function focusChatInputScript(platform) {
+  return `(function () {
+    if (document.querySelector('[data-test-selector="chat-rules-ok-button"]')) return 'rules';
+    var selectors = ${JSON.stringify(CHAT_DOM[platform].inputs)};
+    for (var i = 0; i < selectors.length; i++) {
+      var el = document.querySelector(selectors[i]);
+      if (el && !el.disabled && el.getClientRects().length) { el.focus(); el.click(); el.focus(); return 'ready'; }
+    }
+    return 'no-input';
+  })()`;
+}
+
+function readChatInputScript(platform) {
+  return `(function () {
+    var selectors = ${JSON.stringify(CHAT_DOM[platform].inputs)};
+    for (var i = 0; i < selectors.length; i++) {
+      var el = document.querySelector(selectors[i]);
+      if (!el) continue;
+      var text = el.value !== undefined ? el.value : el.textContent;
+      return String(text || '').replace(/[\\u200B\\uFEFF]/g, '').trim() + (el.querySelector('img') ? '[img]' : '');
+    }
+    return null;
+  })()`;
+}
+
+function clickChatSendScript(platform) {
+  return `(function () {
+    var selectors = ${JSON.stringify(CHAT_DOM[platform].buttons)};
+    for (var i = 0; i < selectors.length; i++) {
+      var btn = document.querySelector(selectors[i]);
+      if (btn && !btn.disabled && btn.getClientRects().length) { btn.click(); return true; }
+    }
+    return false;
+  })()`;
+}
+
+async function waitForChatInput(webContents, platform, timeoutMs) {
+  const until = Date.now() + timeoutMs;
+  let state = 'no-input';
+  while (Date.now() < until) {
+    state = await webContents.executeJavaScript(focusChatInputScript(platform)).catch(() => 'no-input');
+    if (state !== 'no-input') return state;
+    await sleep(300);
+  }
+  return state;
+}
+
+function pressEnter(webContents) {
+  webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+  webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
+  webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+}
+
+const NO_INPUT_MESSAGE =
+  'チャット送信欄が見つかりませんでした（未ログインの可能性があります。環境設定のアカウント連携をご確認ください）';
+
+async function submitChatMessage(channelName, platform, message) {
+  const freshlyLoaded = chatIntegrationLoadedChannel[platform] !== channelName;
+  let view = await getChatTargetView(channelName);
+  return withAttachedForAutomation(view, async () => {
+    const webContents = view.webContents;
+    let state = await waitForChatInput(webContents, platform, freshlyLoaded ? 12000 : 3000);
+    if (state === 'no-input' && !freshlyLoaded) {
+      // ログイン前に読み込んだままのページ等が残っている場合があるため、一度読み込み直す
+      view = await getChatTargetView(channelName, { force: true });
+      view.webContents.focus();
+      state = await waitForChatInput(view.webContents, platform, 12000);
+    }
+    if (state === 'rules') {
+      throw new Error('チャットルールへの同意が必要です。チャット統合の「タブ」でこの配信を開いて同意してください');
+    }
+    if (state !== 'ready') throw new Error(NO_INPUT_MESSAGE);
+    // 読み込み直後はチャットサーバーへの接続が終わっておらず、送信が黙って捨てられることがある
+    if (freshlyLoaded) await sleep(1500);
+    await webContents.executeJavaScript(focusChatInputScript(platform));
+
+    webContents.selectAll(); // 送り損ねた文字が残っていた場合に二重にならないよう置き換える
+    await webContents.insertText(message);
+    await sleep(150);
+    const typed = await webContents.executeJavaScript(readChatInputScript(platform));
+    if (!typed) throw new Error('送信欄に文字を入力できませんでした。チャット統合の「タブ」から送信してください');
+
+    const clicked = await webContents.executeJavaScript(clickChatSendScript(platform));
+    if (!clicked) pressEnter(webContents);
+
+    for (let i = 0; i < 20; i++) {
+      await sleep(200);
+      const left = await webContents.executeJavaScript(readChatInputScript(platform));
+      if (!left) return;
+    }
+    throw new Error(
+      '送信できませんでした（未ログイン、または配信側の制限（フォロワー限定・低速モード等）の可能性があります。「タブ」で確認してください）'
+    );
+  });
+}
+
+// 連続で送信した場合に同じビューを同時に操作しないよう、順番に処理する
+let chatSendQueue = Promise.resolve();
+
+function sendChatIntegrationMessage(channelName, message) {
+  const trimmed = String(message || '').trim();
+  if (!trimmed) return Promise.reject(new Error('メッセージを入力してください'));
+  const entry = streamViews.get(channelName);
+  if (!entry) return Promise.reject(new Error('チャンネルが見つかりません'));
+  const job = chatSendQueue.then(() => submitChatMessage(channelName, entry.platform || 'twitch', trimmed));
+  chatSendQueue = job.catch(() => {});
+  return job;
+}
+
 /**
- * document.execCommand('insertText', ...) はページ内スクリプトからの合成入力のため、
- * Twitchのリッチテキスト編集（Slate）側で「本物のユーザー入力」と認識されない場合がある
- * （タブを直接開いて操作している時は動くのに、時系列統合モード側の裏読み込みビューだと
- * 反映されない、という実機報告の原因と考えられる）。webContents.sendInputEvent は
- * Electron/Chromiumの入力パイプラインへ本物のキーイベントとして送られるため、実際に
- * キーボードで入力したのと同じように扱われ、より確実に反映される。
+ * document.execCommand('insertText', ...) はTwitchのリッチテキスト編集で本物の入力と認識されない
+ * 場合があるため、スタンプ挿入は本物のキーイベントとして1文字ずつ送る。
  */
 async function nativeTypeText(webContents, text) {
   for (const ch of Array.from(text)) {
     webContents.sendInputEvent({ type: 'char', keyCode: ch });
     // eslint-disable-next-line no-await-in-loop
-    await new Promise((resolve) => setTimeout(resolve, 15));
-  }
-}
-
-/**
- * Kickのチャット入力欄DOMは非公開（Bot対策により本セッションでは自動調査もできなかった）ため、
- * Twitch/YouTubeで実際に見つかりやすかったパターン（contenteditable、role="textbox"、
- * placeholderにメッセージ入力を示す語を含むtextarea等）を一通り試す推測実装にしている。
- * 実機での動作確認の結果、ここに一致しない場合はセレクタの調整が必要。
- */
-const KICK_CHAT_INPUT_FOCUS_SCRIPT = `(function () {
-  var candidates = Array.prototype.slice.call(document.querySelectorAll(
-    '[contenteditable="true"][role="textbox"], [contenteditable="true"], textarea, input[type="text"]'
-  ));
-  var input = candidates.find(function (el) {
-    var placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
-    var aria = (el.getAttribute('aria-label') || '').toLowerCase();
-    return /message|chat|メッセージ|チャット/.test(placeholder + ' ' + aria);
-  }) || candidates[0];
-  if (!input) return 'no-input';
-  input.focus();
-  return 'ready';
-})();`;
-
-async function sendChatIntegrationMessage(channelName, message) {
-  const trimmed = String(message || '').trim();
-  if (!trimmed) throw new Error('メッセージを入力してください');
-  const entry = streamViews.get(channelName);
-  if (!entry) throw new Error('チャンネルが見つかりません');
-  const platform = entry.platform || 'twitch';
-  const view = await getChatTargetView(channelName);
-  const webContents = view.webContents;
-
-  // YouTubeはexecCommand('insertText')による合成入力で問題なく反映されることが実機で
-  // 確認できているため、そのまま使う。Twitchは同じ方式だと、タブを直接開いて操作している時は
-  // 動くのに、時系列統合モードの裏読み込みビュー経由だと反映されないという実機報告が続いたため、
-  // 「本物のキー入力」としてChromiumの入力パイプラインに直接送るwebContents.sendInputEvent
-  // （nativeTypeText）による1文字ずつのタイピングに切り替えた。
-  if (platform === 'youtube') {
-    const script = `(function () {
-          var input = document.querySelector('#input.yt-live-chat-message-input-renderer') ||
-            document.querySelector('div#input[contenteditable="true"]');
-          if (!input) return 'no-input';
-          input.focus();
-          document.execCommand('insertText', false, ${JSON.stringify(trimmed)});
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          var btn = document.querySelector('#send-button button');
-          if (btn && !btn.disabled) { btn.click(); return 'sent'; }
-          return 'need-native-enter';
-        })();`;
-    const result = await withAttachedForAutomation(view, async () => {
-      const r = await webContents.executeJavaScript(script);
-      if (r === 'need-native-enter') {
-        webContents.focus();
-        webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-        webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
-        webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-        return 'sent';
-      }
-      return r;
-    });
-    if (result === 'no-input') {
-      throw new Error(
-        'チャット送信欄が見つかりませんでした（未ログインの可能性があります。設定画面のアカウント連携をご確認ください）'
-      );
-    }
-    return;
-  }
-
-  if (platform === 'kick') {
-    // Kickのチャット入力欄は非公開のDOM構造（Bot対策で自動調査もできなかった）のため、
-    // 想定されるパターンを複数試す推測実装。実機での動作確認・セレクタ調整が別途必要。
-    const result = await withAttachedForAutomation(view, async () => {
-      const r = await webContents.executeJavaScript(KICK_CHAT_INPUT_FOCUS_SCRIPT);
-      if (r !== 'ready') return r;
-      await nativeTypeText(webContents, trimmed);
-      webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-      webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
-      webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-      return 'sent';
-    });
-    if (result === 'no-input') {
-      throw new Error(
-        'チャット送信欄が見つかりませんでした（未ログインの可能性、またはKick側のUI変更でセレクタが合っていない可能性があります）'
-      );
-    }
-    return;
-  }
-
-  // Twitch: フォーカスだけスクリプトで行い、実際の文字入力・送信はElectron側からの
-  // 本物のキーイベントで行う。
-  const focusScript = `(function () {
-          var input = document.querySelector('div[data-a-target="chat-input"][contenteditable="true"]') ||
-            document.querySelector('[contenteditable="true"][role="textbox"]');
-          if (!input) return 'no-input';
-          input.focus();
-          return 'ready';
-        })();`;
-
-  const result = await withAttachedForAutomation(view, async () => {
-    const r = await webContents.executeJavaScript(focusScript);
-    if (r !== 'ready') return r;
-    await nativeTypeText(webContents, trimmed);
-    webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-    webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
-    webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-    return 'sent';
-  });
-  if (result === 'no-input') {
-    throw new Error(
-      'チャット送信欄が見つかりませんでした（未ログインの可能性があります。設定画面のアカウント連携をご確認ください）'
-    );
+    await sleep(15);
   }
 }
 
@@ -1036,6 +1042,7 @@ async function insertIntoChatInput(channelName, text) {
         })();`;
 
   const result = await withAttachedForAutomation(view, async () => {
+    await waitForChatInput(webContents, platform, 10000); // 読み込み直後は入力欄がまだ無い
     if (platform === 'youtube') {
       let r = await webContents.executeJavaScript(youtubeClickScript);
       // ピッカー内に該当スタンプが見つからなかった場合（グローバル絵文字など、
@@ -1058,72 +1065,72 @@ async function insertIntoChatInput(channelName, text) {
   }
 }
 
-// ---- 「時系列統合」モードでのYouTubeチャット取り込み（裏読み込み＋DOM監視） ----
-// Twitch側は匿名IRC（justinfan）で本物のプロトコルに直接接続できるが、YouTubeには
-// 同等の無料・匿名で使える公開プロトコルが無い。そのため、既にタブモードで使っている公式の
-// ライブチャット埋め込みページ（youtube.com/live_chat、APIキー不要）を画面には出さずに
-// 裏で読み込み、新着メッセージのDOM要素をMutationObserverで検知して取り込む
-// （youtubeChatScraperPreload.js参照）。負荷を抑えるため、時系列統合モードでパネルを
-// 開いている間だけ生成し、閉じたら破棄する（syncYoutubeChatWatch/stopAllYoutubeChatWatch）。
-const youtubeChatWatchViews = {}; // { [channelName]: BrowserView }（addBrowserViewはしない＝非表示のまま）
+// ---- 全タブ統合・コメント流し用のYouTubeチャット取り込み ----
+// Twitch/Kickはレンダラーから直接WebSocket接続するが、YouTubeはCORSの制約があるためここで
+// ポーリングする（方式の詳細は youtubeLiveChat.js 参照）。
+const youtubeChatWatchers = {}; // { [channelName]: { videoId, stop() } }
 
 function startYoutubeChatWatch(channelName, videoId) {
-  if (youtubeChatWatchViews[channelName]) return;
-  const parent = store.get('parentDomain');
-  const view = new BrowserView({
-    webPreferences: {
-      contextIsolation: true,
-      sandbox: true,
-      partition: PLATFORM_CONFIG.youtube.partition,
-      preload: YOUTUBE_CHAT_SCRAPER_PRELOAD,
-    },
+  youtubeChatWatchers[channelName] = watchLiveChat(videoId, {
+    onMessage: ({ username, message, parts }) =>
+      notifyRenderer('youtube-chat:message', { channel: channelName, username, message, parts }),
+    onError: (err) => console.error('[youtube-chat]', channelName, err.message || err),
   });
-  youtubeChatWatchViews[channelName] = view;
-  try {
-    view.webContents.setAudioMuted(true); // 万一音声を持つ要素があっても無音化しておく
-  } catch (_) {
-    /* ignore */
-  }
-  view.webContents.on('did-finish-load', () => {
-    view.webContents.send('youtube-chat-watch:init', { channel: channelName });
-  });
-  view.webContents
-    .loadURL(`https://www.youtube.com/live_chat?v=${encodeURIComponent(videoId)}&embed_domain=${encodeURIComponent(parent)}`)
-    .catch(() => {
-      /* 取り込みできなくてもタイムライン自体は動くので無視 */
-    });
 }
 
 function stopYoutubeChatWatch(channelName) {
-  const view = youtubeChatWatchViews[channelName];
-  if (!view) return;
-  delete youtubeChatWatchViews[channelName];
-  try {
-    view.webContents.setAudioMuted(true);
-    view.webContents.loadURL('about:blank');
-  } catch (_) {
-    /* ignore */
-  }
-  // addBrowserViewしていないので removeBrowserView は不要。破棄は猶予を置いて明示的に行う
-  // （scheduleWebContentsDestroy参照。長時間の使用でメモリが増え続ける問題への対応）。
-  scheduleWebContentsDestroy(view.webContents);
+  const watcher = youtubeChatWatchers[channelName];
+  if (!watcher) return;
+  delete youtubeChatWatchers[channelName];
+  watcher.stop();
 }
 
 function stopAllYoutubeChatWatch() {
-  Object.keys(youtubeChatWatchViews).forEach(stopYoutubeChatWatch);
+  Object.keys(youtubeChatWatchers).forEach(stopYoutubeChatWatch);
 }
 
-/** 現在開いているチャンネルのうち、時系列統合で取り込み対象にしたいYouTubeチャンネル名の配列を渡して同期する */
+/** 現在開いているチャンネルのうち、取り込み対象にしたいYouTubeチャンネル名の配列を渡して同期する */
 function syncYoutubeChatWatch(wantedChannelNames) {
   const wanted = new Set(wantedChannelNames || []);
   wanted.forEach((channelName) => {
-    if (youtubeChatWatchViews[channelName]) return;
     const entry = streamViews.get(channelName);
     if (!entry || entry.platform !== 'youtube' || !entry.youtubeVideoId) return;
+    const current = youtubeChatWatchers[channelName];
+    if (current && current.videoId === entry.youtubeVideoId) return;
+    stopYoutubeChatWatch(channelName);
     startYoutubeChatWatch(channelName, entry.youtubeVideoId);
   });
-  Object.keys(youtubeChatWatchViews).forEach((channelName) => {
-    if (!wanted.has(channelName)) stopYoutubeChatWatch(channelName);
+  Object.keys(youtubeChatWatchers).forEach((channelName) => {
+    if (!wanted.has(channelName) || !streamViews.has(channelName)) stopYoutubeChatWatch(channelName);
+  });
+}
+
+// ---- Kickチャット取り込み（全タブ統合・コメント流し用。方式の詳細は kickLiveChat.js 参照） ----
+const kickChatWatchers = {}; // { [channelName]: { stop() } }
+
+function stopKickChatWatch(channelName) {
+  const watcher = kickChatWatchers[channelName];
+  if (!watcher) return;
+  delete kickChatWatchers[channelName];
+  watcher.stop();
+}
+
+function stopAllKickChatWatch() {
+  Object.keys(kickChatWatchers).forEach(stopKickChatWatch);
+}
+
+function syncKickChatWatch(wantedChannelNames) {
+  const wanted = new Set(wantedChannelNames || []);
+  wanted.forEach((channelName) => {
+    const entry = streamViews.get(channelName);
+    if (!entry || entry.platform !== 'kick' || kickChatWatchers[channelName]) return;
+    kickChatWatchers[channelName] = watchKickChat(channelName, KICK_PARTITION, {
+      onMessage: (message) => notifyRenderer('kick-chat:message', { channel: channelName, ...message }),
+      onError: (err) => notifyRenderer('kick-chat:error', { channel: channelName, error: String(err.message || err) }),
+    });
+  });
+  Object.keys(kickChatWatchers).forEach((channelName) => {
+    if (!wanted.has(channelName) || !streamViews.has(channelName)) stopKickChatWatch(channelName);
   });
 }
 
@@ -1301,6 +1308,7 @@ const floatingDropdowns = {
 };
 
 function hideContentViewsForOverlay() {
+  commentFlow.scheduleSync();
   if (!mainWindow || contentViewsHiddenForOverlay) return;
   getStreamAndDropsViews().forEach((view) => {
     try {
@@ -1319,6 +1327,7 @@ function hideContentViewsForOverlay() {
 }
 
 function showContentViewsForOverlay() {
+  commentFlow.scheduleSync();
   if (!mainWindow || !contentViewsHiddenForOverlay) return;
   getStreamAndDropsViews().forEach((view) => {
     try {
@@ -1422,8 +1431,17 @@ function createMainWindow() {
     }
   });
 
+  ['move', 'resize', 'maximize', 'unmaximize', 'minimize', 'restore', 'show', 'hide'].forEach((name) => {
+    mainWindow.on(name, () => commentFlow.scheduleSync());
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
+    commentFlow.destroy();
+    // 非表示の取り込みウィンドウが残るとアプリが終了しないため、ここで必ず閉じる
+    stopAllKickChatWatch();
+    stopAllYoutubeChatWatch();
+    closeDropsClaimWindows();
     // 配信チェックウィンドウは parent 指定を持たない完全独立ウィンドウ（＝Electronの
     // 親子連動では閉じない）ため、メインウィンドウが閉じられた時に取り残されないよう
     // 明示的に閉じる。
@@ -1755,32 +1773,12 @@ function ensureYoutubeEmbedServer() {
       return;
     }
     const videoId = u.searchParams.get('video') || '';
-    // iframe（youtube.com、別ドキュメント）はタイルのドラッグ移動・端リサイズ検知
-    // （tileInteractionPreload.jsがこのラッパーページのwindowに仕込むmousedown/mousemove）が
-    // 届かない。そのため映像を100%いっぱいにはせず、周囲に縁を残しておく。
-    // 2026-08-09変更（実機報告対応、2回目）: 「縁が太い」「リサイズ判定をもっと外側だけにしてほしい」
-    // との追加報告を受け、20px→14px→10pxへ再縮小。sendEdgeConfig()でYouTubeタイルにのみ
-    // edgePx:YOUTUBE_TILE_EDGE_PX(6px)を送るようにしたため、外側6pxがリサイズ、残り4pxが
-    // 移動のドラッグ開始点になる（ドラッグ中にポインタがiframe上に入っても追従できるよう、
-    // tileInteractionPreload.js側でドラッグ中だけiframeのpointer-eventsを無効化している）。
-    // 2026-08-09追加（実機報告対応）: この縁でドラッグを開始すると、Chromiumの既定のテキスト選択/
-    // ネイティブドラッグ操作が同時に発生し、タイル全体が青くハイライトされたように見える不具合が
-    // あった。CSS(user-select:none等)だけでは実機で解消しきれなかったため、sendEdgeConfig()で
-    // YouTubeタイルにのみalwaysPreventDefault:trueを送り、tileInteractionPreload.js側で
-    // 移動ゾーンのmousedownでもpreventDefaultするよう変更した（詳細は同ファイルのコメント参照。
-    // このラッパーの縁には保護すべきクリック可能要素が無いため安全）。html/body/frame/iframe
-    // 全体のuser-select:none・-webkit-user-drag:noneは保険として残す。
+    // 映像（youtube.comのiframe）はタイルいっぱいに表示し、周囲に縁は付けない。
+    // タイルの移動と端からのリサイズは、iframe内に注入したtileInteractionPreload.jsが受け持つ
+    // （有効な辺はsendEdgeConfig()がiframeにも送る）。
     // id="player" + enablejsapi=1 は、音量調整（applyChannelVolume）がIFrame Player APIの
     // postMessageコマンドでこのiframeを操作するために必要（<video>要素はクロスオリジンで直接触れないため）。
-    // 2026-08-09追加（実機報告対応、「メタ情報の縁とドラッグ可能な縁が二重になっている」）:
-    // このラッパーの縁(.frame)は本来ドラッグ検知専用の透明な当たり判定でよいが、視認性のために
-    // #141416の可視ボーダーとして描画していた。下辺だけは、edgeConfigFor()でstream側のbottomを
-    // 常時falseにしてtile-info-bar（renderer.js側の下端26px帯）に一本化済みなのに、この可視ボーダー
-    // だけが「もう1本の縁」として直上に残ってしまい、tile-info-barの帯と隣接して二重線に見える
-    // 原因になっていた。border-bottomのみ0にして映像をtile-info-barの真上まで届かせ、下端の
-    // 縁（見た目・ドラッグ判定とも）をtile-info-bar側だけに統一する（上・左・右は従来通り、
-    // それぞれの辺のリサイズ検知用の可視ボーダーとして残す）。
-    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;user-select:none;-webkit-user-select:none;}.frame{position:absolute;inset:0;box-sizing:border-box;border:10px solid #141416;border-bottom:0;-webkit-user-drag:none;}iframe{width:100%;height:100%;border:0;display:block;-webkit-user-drag:none;}</style></head><body><div class="frame"><iframe id="player" src="https://www.youtube.com/embed/${encodeURIComponent(videoId)}?autoplay=1&enablejsapi=1&origin=${encodeURIComponent(`http://127.0.0.1:${YOUTUBE_EMBED_SERVER_PORT}`)}" allow="autoplay; encrypted-media" allowfullscreen></iframe></div></body></html>`;
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;user-select:none;-webkit-user-select:none;}iframe{position:absolute;inset:0;width:100%;height:100%;border:0;display:block;-webkit-user-drag:none;}</style></head><body><iframe id="player" src="https://www.youtube.com/embed/${encodeURIComponent(videoId)}?autoplay=1&enablejsapi=1&origin=${encodeURIComponent(`http://127.0.0.1:${YOUTUBE_EMBED_SERVER_PORT}`)}" allow="autoplay; encrypted-media" allowfullscreen></iframe></body></html>`;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
   });
@@ -1834,6 +1832,8 @@ function addChannel(channelName, opts = {}) {
       sandbox: true,
       partition,
       preload: TILE_DRAG_PRELOAD,
+      // YouTubeは映像が別ドメインのiframeのため、画面を掴んで動かせるようiframe内でもプリロードを動かす
+      nodeIntegrationInSubFrames: platform === 'youtube',
     },
   });
   const chatView = new BrowserView({
@@ -2047,6 +2047,7 @@ function removeChannel(channelName) {
   scheduleWebContentsDestroy(entry.streamView.webContents);
   scheduleWebContentsDestroy(entry.chatView.webContents);
   streamViews.delete(channelName);
+  commentFlow.scheduleSync();
   notifyRenderer('tile:bar-remove', channelName);
   // 削除したチャンネルがアクティブタイル情報帯（activeInfoBarView）の対象だった場合は、
   // 存在しないチャンネルを表示し続けないよう非表示にしてクリアする。
@@ -2337,7 +2338,8 @@ function parseLayoutShareUrl(urlStr) {
   const youtubeVideoIds = [];
   payload.channels.forEach((c, i) => {
     const name = String(c || '').trim();
-    if (!name || seen.has(name)) return;
+    // 共有URLは他人が作れるため、タグを作れる文字や制御文字を含む名前は読み込まない（引用符や&は正当な名前にも含まれ、表示側で無害化する）
+    if (!name || /[<>\x00-\x1f]/.test(name) || seen.has(name)) return;
     seen.add(name);
     if (channels.length < LAYOUT_SHARE_MAX_CHANNELS) {
       channels.push(name);
@@ -2581,6 +2583,7 @@ function setChannelVolume(channelName, volume) {
  * 追従させる（同じタイミングで両方更新しないと、ドラッグ/リサイズ中に位置がずれて見える）。
  */
 function pushTileBarBounds(channelName, x, y, width, height) {
+  commentFlow.scheduleSync();
   notifyRenderer('tile:bar-bounds', { channel: channelName, x, y, width, height });
   if (channelName === activeTileChannel && activeInfoBarView) {
     try {
@@ -2693,21 +2696,108 @@ function relayoutStreamViews() {
   });
 }
 
-/** 全タイルを現在のチャンネル数に応じたレイアウトへ一括リセットする（自由配置が崩れた時の避難ボタン用）。
- *  2026-08-08: 中身をcomputeAutoGridRects（均等グリッドのみ）からcomputeTemplateRects
- *  （1〜9枚の見栄え重視テンプレート、10枚以上は従来の均等グリッドにフォールバック）へ置き換え。 */
-function autoArrangeAllTiles() {
+/** 表示順に並んだ、今開いている配信名の一覧 */
+function orderedChannels() {
   const order = store.get('channelOrder').filter((c) => streamViews.has(c));
   streamViews.forEach((_v, c) => {
     if (!order.includes(c)) order.push(c);
   });
-  const rects = computeTemplateRects(order.length);
-  const layouts = {};
-  order.forEach((c, i) => {
-    layouts[c] = rects[i];
-  });
+  return order;
+}
+
+/** 今のタイル配置を保存できる形にする */
+function currentLayoutItems() {
+  const chatHidden = store.get('chatHidden');
+  return orderedChannels().map((channel) => ({
+    channel,
+    rect: { ...ensureTileLayout(channel) },
+    chatHidden: !!chatHidden[channel],
+  }));
+}
+
+/**
+ * 自動整列。kind:
+ *   'fit'    映像が16:9ぴったりになる大きさで敷き詰める（黒帯・無駄な拡大をなくす）
+ *   'last'   同じ枚数の時に最後に手で動かした配置へ戻す
+ *   'grid'   従来の均等分割
+ *   'preset' 名前を付けて保存した配置
+ */
+function arrangeTiles(kind, name) {
+  const order = orderedChannels();
+  if (!order.length || !mainWindow) return { ok: false, error: '配信がありません' };
+  const layouts = store.get('tileLayouts');
+
+  if (kind === 'fit') {
+    const { height } = mainWindow.getContentBounds();
+    const rects = computeFittedRects(
+      order.map((c) => !isChatHidden(c)),
+      {
+        width: getUsableContentWidth(),
+        height: height - HEADER_HEIGHT,
+        infoBarHeight: store.get('tileInfoBarEnabled') ? TILE_INFO_BAR_HEIGHT : 0,
+        minTileWidth: MIN_TILE_WIDTH,
+        minTileHeight: MIN_TILE_HEIGHT,
+      }
+    );
+    if (!rects.length) return { ok: false, error: '画面が小さすぎて整列できません' };
+    order.forEach((c, i) => {
+      layouts[c] = rects[i];
+    });
+  } else if (kind === 'grid') {
+    const rects = computeTemplateRects(order.length);
+    order.forEach((c, i) => {
+      layouts[c] = rects[i];
+    });
+  } else {
+    const items =
+      kind === 'preset'
+        ? (store.get('layoutPresets').find((p) => p.name === name) || {}).items
+        : store.get('layoutMemory')[String(order.length)];
+    if (!items) {
+      return {
+        ok: false,
+        error: kind === 'preset' ? 'プリセットが見つかりません' : `${order.length}枚の時の配置はまだ記憶されていません`,
+      };
+    }
+    const assigned = assignSavedRects(order, items);
+    const chatHidden = store.get('chatHidden');
+    order.forEach((c, i) => {
+      const item = assigned[i];
+      if (!item) return; // 保存時より多い分は今の場所のまま
+      layouts[c] = { ...item.rect };
+      // YouTube/Kickはチャット欄を出せないため、Twitchだけ表示状態も復元する
+      const isTwitch = (streamViews.get(c).platform || 'twitch') === 'twitch';
+      if (kind === 'preset' && isTwitch) chatHidden[c] = !!item.chatHidden;
+    });
+    store.set('chatHidden', chatHidden);
+    order.forEach(sendEdgeConfig);
+  }
+
   store.set('tileLayouts', layouts);
   relayoutStreamViews();
+  notifyRenderer('channels:changed');
+  return { ok: true };
+}
+
+function listLayoutPresets() {
+  return store.get('layoutPresets').map((p) => ({ name: p.name, count: p.items.length }));
+}
+
+function saveLayoutPreset(rawName) {
+  const items = currentLayoutItems();
+  if (!items.length) return { ok: false, error: '配信がありません' };
+  const presets = store.get('layoutPresets');
+  let name = String(rawName || '').trim().slice(0, 30);
+  if (!name) {
+    let n = 1;
+    while (presets.some((p) => p.name === `プリセット${n}`)) n++;
+    name = `プリセット${n}`;
+  }
+  const index = presets.findIndex((p) => p.name === name);
+  if (index === -1) presets.push({ name, items });
+  else presets[index] = { name, items }; // 同じ名前は上書き
+  store.set('layoutPresets', presets.slice(-20));
+  return { ok: true, presets: listLayoutPresets() };
 }
 
 /**
@@ -2725,6 +2815,11 @@ function commitTileLayout(channelName, rect) {
   layouts[channelName] = rect;
   store.set('tileLayouts', layouts);
   relayoutStreamViews();
+  // 手で動かした配置は、枚数ごとに「以前の配置」として覚えておく
+  const items = currentLayoutItems();
+  const memory = store.get('layoutMemory');
+  memory[String(items.length)] = items;
+  store.set('layoutMemory', memory);
 }
 
 // ---- アクティブタイルのメタ情報帯（2026-08-09新設） ----
@@ -2869,33 +2964,24 @@ function edgeConfigFor(channelName, target) {
   return { top: true, bottom: !infoBarEnabled, left: true, right: isChatHidden(channelName) };
 }
 
-// 2026-08-09追加（実機報告対応）: YouTubeの自前ラッパー（ensureYoutubeEmbedServer参照）は
-// 縁でのドラッグ開始時にChromiumの既定のテキスト選択/ネイティブドラッグが同時に発生し、
-// タイル全体が選択されたように見える不具合があった。CSS(user-select:none等)だけでは解消しきれず、
-// 実機で再現が続いたため、YouTubeタイルに限り「移動ゾーンのmousedownでもpreventDefaultする」
-// （tileInteractionPreload.js側のalwaysPreventDefault）に切り替える。ラッパーの縁部分には
-// 元々Twitchのアバター画像等のような保護すべきクリック可能要素が無い（実際のYouTube UIは
-// クロスオリジンiframeの中にあり、この縁はもっぱらこちら側のドラッグ検知専用のため）、
-// Twitch/Kickと違って安全に常時preventDefaultできる。
-// また「リサイズ判定をもっと外側だけにしてほしい・縁全体をもっと狭くしてほしい」という
-// 実機報告を受け、YouTubeタイルのみリサイズ判定の縁幅(EDGE_PX)を10→6pxに縮小する
-// （ラッパー側の縁自体も14px→10pxに縮小、下記ensureYoutubeEmbedServer参照。ただし下辺のみ
-// 2026-08-09の追加対応でtile-info-barと二重に見えないよう可視ボーダーを0にしており、
-// 現在は上・左・右の3辺だけが10pxの可視ボーダー、下辺はtile-info-bar側に一本化されている）。
+// YouTubeタイルは、端の6pxをリサイズ用の縁として扱う（見た目の枠は無い。「リサイズ判定は
+// 外側だけに」という実機報告を受けた幅）。移動ゾーンのmousedownでも常にpreventDefaultする
+// （alwaysPreventDefault。ドラッグ開始時にタイル全体が選択されたように見える不具合への対策）。
 const YOUTUBE_TILE_EDGE_PX = 6;
 
 /** プリロードへ「今どの辺が有効か」を送る（初回・チャット非表示切替時・ページ再読み込み後に呼ぶ） */
 function sendEdgeConfig(channelName) {
   const entry = streamViews.get(channelName);
   if (!entry) return;
-  const isYoutube = entry.platform === 'youtube';
   try {
-    entry.streamView.webContents.send('tile-edge-config', {
-      channel: channelName,
-      target: 'stream',
-      edges: edgeConfigFor(channelName, 'stream'),
-      ...(isYoutube ? { edgePx: YOUTUBE_TILE_EDGE_PX, alwaysPreventDefault: true } : {}),
-    });
+    const contents = entry.streamView.webContents;
+    const payload = streamEdgePayload(channelName);
+    if (entry.platform === 'youtube') {
+      // 映像はiframeがタイル全面を覆っているため、iframe内のプリロードにも送る
+      contents.mainFrame.framesInSubtree.forEach((frame) => frame.send('tile-edge-config', payload));
+    } else {
+      contents.send('tile-edge-config', payload);
+    }
   } catch (_) {
     /* ビュー破棄後などは無視 */
   }
@@ -2908,6 +2994,17 @@ function sendEdgeConfig(channelName) {
   } catch (_) {
     /* ビュー破棄後などは無視 */
   }
+}
+
+/** 配信側のプリロードへ送る内容 */
+function streamEdgePayload(channelName) {
+  const isYoutube = streamViews.get(channelName).platform === 'youtube';
+  return {
+    channel: channelName,
+    target: 'stream',
+    edges: edgeConfigFor(channelName, 'stream'),
+    ...(isYoutube ? { edgePx: YOUTUBE_TILE_EDGE_PX, alwaysPreventDefault: true } : {}),
+  };
 }
 
 function startTileInteraction(channelName, type, dir, screenX, screenY, origin) {
@@ -3005,6 +3102,7 @@ function stopTileInteraction() {
  * 常時監視のポーリングは行わない。
  */
 function ensureDropsView() {
+  commentFlow.scheduleSync();
   if (dropsView) return dropsView;
 
   dropsView = new BrowserView({
@@ -3030,6 +3128,7 @@ function relayoutDropsView() {
 }
 
 function hideDropsView() {
+  commentFlow.scheduleSync();
   if (!dropsView || !mainWindow) return;
   const view = dropsView;
   try {
@@ -3056,6 +3155,7 @@ function hideDropsView() {
  * ログイン済みであれば、ここでもログイン状態が引き継がれた状態で表示される。
  */
 function ensureKickDropsView() {
+  commentFlow.scheduleSync();
   if (kickDropsView) return kickDropsView;
 
   kickDropsView = new BrowserView({
@@ -3080,6 +3180,7 @@ function relayoutKickDropsView() {
 }
 
 function hideKickDropsView() {
+  commentFlow.scheduleSync();
   if (!kickDropsView || !mainWindow) return;
   const view = kickDropsView;
   try {
@@ -3097,38 +3198,30 @@ function hideKickDropsView() {
   if (!contentViewsHiddenForOverlay) relayoutStreamViews();
 }
 
-/**
- * Drops進捗の「確認操作」トリガー。DOM読み取り方式（企画合意事項）。
- * ページを丸ごと描画し終えている前提で、進捗バー要素をスクレイプする。
- * 非公式手法のため、Twitch側のDOM構造変更で動かなくなる可能性がある点に注意。
- */
-async function readDropsProgress() {
-  const view = ensureDropsView();
-  await view.webContents.executeJavaScript('new Promise(r => { if (document.readyState === "complete") r(); else window.addEventListener("load", r); })');
+// 完了したドロップ/報酬の確認・受け取り（非表示ウィンドウで実行、dropsClaim.js参照）
+const DROPS_CLAIM_INTERVAL_MS = 5 * 60 * 1000;
+const dropsClaimRunning = {}; // { [platform]: Promise }
 
-  const script = `
-    (function () {
-      const cards = Array.from(document.querySelectorAll('[data-test-selector="drops-campaign-details__progress-description"], .tw-progress-bar'));
-      const results = [];
-      document.querySelectorAll('[class*="progress-bar"]').forEach((el) => {
-        const label = el.getAttribute('aria-valuenow');
-        if (label !== null) {
-          results.push({
-            valueNow: el.getAttribute('aria-valuenow'),
-            valueMax: el.getAttribute('aria-valuemax'),
-            text: el.closest('div')?.innerText?.slice(0, 200) || '',
-          });
-        }
+function runDropsClaim(platform) {
+  if (!dropsClaimRunning[platform]) {
+    const partition = platform === 'kick' ? KICK_PARTITION : PLATFORM_CONFIG.twitch.partition;
+    dropsClaimRunning[platform] = claimDrops(platform, partition)
+      .then((result) => {
+        notifyRenderer('drops-claim:result', { platform, ...result });
+        return result;
+      })
+      .finally(() => {
+        delete dropsClaimRunning[platform];
       });
-      return { count: results.length, items: results, scrapedAt: Date.now() };
-    })();
-  `;
-
-  try {
-    return await view.webContents.executeJavaScript(script);
-  } catch (err) {
-    return { error: String(err) };
   }
+  return dropsClaimRunning[platform];
+}
+
+function runEnabledDropsClaims() {
+  const config = store.get('dropsAutoClaim');
+  Object.keys(config).forEach((platform) => {
+    if (config[platform]) runDropsClaim(platform);
+  });
 }
 
 // ---- アカウント連携（方式B: 専用ログイン + セッション共有） ----
@@ -3147,6 +3240,7 @@ async function readDropsProgress() {
 const KICK_SITE_LOGIN_CFG = { partition: KICK_PARTITION, loginUrl: 'https://kick.com/' };
 
 function openAccountLogin(platform) {
+  commentFlow.scheduleSync();
   const cfg = platform === 'kick' ? KICK_SITE_LOGIN_CFG : PLATFORM_CONFIG[platform];
   if (!cfg || !mainWindow) return;
   if (accountLoginView) closeAccountLogin();
@@ -3171,6 +3265,7 @@ function relayoutAccountLoginView() {
 }
 
 function closeAccountLogin() {
+  commentFlow.scheduleSync();
   if (!accountLoginView || !mainWindow) return;
   const view = accountLoginView;
   try {
@@ -4234,7 +4329,7 @@ async function fetchTwitchStreamMeta(channelNames) {
 }
 
 /**
- * Kickチャンネル1件分のタイトル・カテゴリ・視聴者数を取得する。resolveKickChatroomId（L3270〜）と
+ * Kickチャンネル1件分のタイトル・カテゴリ・視聴者数を取得する。以前のチャットルームID解決と
  * 同じ「隠しBrowserViewでkick.com自身を読み込み、その中からsame-origin fetch()する」方式
  * （Cloudflareのボット判定回避のため）。1件ごとにBrowserView生成が必要でコストが高いため、
  * 呼び出し側（fetchAllStreamMeta）で同時実行数を絞って呼ぶこと。
@@ -4258,7 +4353,7 @@ async function fetchKickStreamMeta(channelName) {
             gameName: category || '',
             viewerCount: Number(live.viewer_count) || 0,
             // created_at はkick.com自身のフロントエンドが配信経過時間表示に使っているのを
-            // 参考にした非公式フィールド名（resolveKickChatroomId等と同じく、Kick側の仕様変更で
+            // 参考にした非公式フィールド名（他の非公式取得と同じく、Kick側の仕様変更で
             // 効かなくなる可能性がある）。無い場合はnullのまま返し、呼び出し元で経過時間非表示にする。
             startedAt: live.created_at || null,
             // 項目32（統合チャットのチャンネルアイコン表示）用。r.json.user.profile_picは
@@ -4953,6 +5048,7 @@ function getTwitchAuthViewTopOffset(hostWindow) {
 }
 
 function openTwitchAuthView(url, hostWindow) {
+  commentFlow.scheduleSync();
   const host = hostWindow && !hostWindow.isDestroyed() ? hostWindow : mainWindow;
   if (!host) return;
   if (twitchAuthView) closeTwitchAuthView();
@@ -4986,6 +5082,7 @@ function relayoutTwitchAuthView() {
 }
 
 function closeTwitchAuthView() {
+  commentFlow.scheduleSync();
   if (!twitchAuthView) return;
   const view = twitchAuthView;
   const host = twitchAuthHostWindow;
@@ -5193,52 +5290,15 @@ async function getValidTwitchUserAccessToken() {
   return refreshTwitchUserToken();
 }
 
-// ---- Kickチャット（時系列統合モード）用: チャンネル名→chatroom_idの解決 ----
-// KickのライブチャットはPusherというホスト型WebSocketサービスで配信されており、
-// 購読するチャンネル名は chatrooms.{chatroom_id}.v2 という数値IDベースの形式（ユーザー名では購読できない）。
-// このIDは非公式のkick.com/api/v2/channels/{slug}エンドポイントのレスポンス（chatroom.id）から取得する。
-//
-// 当初Node標準のhttpsモジュール（httpsRequestJson）で直接叩いていたが機能しなかった。KickはCloudflareの
-// TLSフィンガープリンティング（JA3等）でBotを判定しており、User-Agentヘッダーだけ偽装してもNodeの
-// TLSスタックはブラウザと異なる指紋になるため弾かれる（他の非公式Kickクライアント実装がこのAPIだけ
-// curlをサブプロセス起動して回避しているのも同じ理由）。そのため、実際にChromiumのネットワークスタックを
-// 使う「隠しBrowserViewでkick.com自身のページを読み込み、そのページ内からsame-origin fetch()する」方式に
-// 変更した（タブモードのポップアウトチャットが正常に読み込めているのと同じ経路）。
-async function resolveKickChatroomId(channelName) {
-  const view = new BrowserView({
-    webPreferences: { contextIsolation: true, sandbox: true, partition: KICK_PARTITION },
-  });
-  try {
-    await view.webContents.loadURL(`https://kick.com/${encodeURIComponent(channelName)}`);
-    const result = await view.webContents.executeJavaScript(`
-      fetch(${JSON.stringify(`https://kick.com/api/v2/channels/${channelName}`)}, { headers: { Accept: 'application/json' } })
-        .then(function (r) { return r.json().then(function (j) { return { status: r.status, json: j }; }); })
-        .then(function (r) { return { ok: true, status: r.status, chatroomId: r.json && r.json.chatroom && r.json.chatroom.id }; })
-        .catch(function (e) { return { ok: false, error: String(e) }; });
-    `);
-    if (result && result.ok && typeof result.chatroomId === 'number') {
-      return { ok: true, chatroomId: result.chatroomId };
-    }
-    return {
-      ok: false,
-      error: `chatroom_idを取得できませんでした（${result && (result.status || result.error)}）`,
-    };
-  } catch (err) {
-    return { ok: false, error: String(err.message || err) };
-  } finally {
-    scheduleWebContentsDestroy(view.webContents, { alreadyLoaded: true });
-  }
-}
-
 // ---- Kick「フォロー中で配信中」一覧（統一フィード用） ----
 // Kickの公式Public API（api.kick.com/public/v1）には「フォロー中チャンネル一覧」を返す
 // エンドポイントが存在しない（channels/livestreamsはどちらもID/スラッグ指定が前提）。
-// そのため、resolveKickChatroomIdと同じ非公式エンドポイント（kick.com/api/v2/channels/followed。
+// そのため、kick.com自身が使う非公式エンドポイント（kick.com/api/v2/channels/followed。
 // kick.com自身のWebアプリが使っているもの）を、同じ「隠しBrowserViewでkick.com自身を読み込み、
 // その中からsame-origin fetch()する」方式で叩く（Node直fetchはCloudflareのTLS指紋判定で弾かれるため）。
 // レスポンスの正確なフィールド名・ページネーション方式は非公開のため、複数の想定パターンを試す
 // ガード実装にしている（Kick側の仕様変更で壊れる可能性がある非公式ヒューリスティックの一つ、
-// resolveKickChatroomIdと同じ位置づけ）。
+// 他の非公式取得と同じ位置づけ）。
 // 重い処理（BrowserView生成・ページ読み込み）のため、Auto Tune-Inのような60秒間隔の常時
 // ポーリングには使わない。統一フィードの手動更新ボタン押下時のみ呼び出す。
 async function fetchKickFollowedChannels() {
@@ -5704,7 +5764,7 @@ function removeYoutubeNotificationTarget(channel) {
 async function fetchAllFollowedTwitchChannels() {
   const token = await getValidTwitchUserAccessToken();
   const auth = store.get('twitchUserAuth');
-  if (!token || !auth) throw new Error('Twitchアカウント連携が必要です（「📡 フィード」パネルから連携してください）');
+  if (!token || !auth) throw new Error('Twitchアカウント連携が必要です（「フィード」パネルから連携してください）');
   const clientId = store.get('helixClientId');
 
   const result = [];
@@ -6046,7 +6106,7 @@ function pickRandomFrom(arr) {
 // ---- Kick版ザッピング候補取得 ----
 // Kickは公式Public API（api.kick.com/public/v1）にclient_credentialsグラントによる
 // App Access Token（アプリ登録のClient ID/Secretのみで取得可能、ユーザーのログイン状態は不要）が
-// 存在するため、resolveKickChatroomId等で使っている「隠しBrowserView経由のsame-origin fetch」
+// 存在するため、Kickの他の取得処理で使っている「隠しBrowserView経由のsame-origin fetch」
 // （TLSフィンガープリンティング回避目的）は不要。この非公式回避が必要なのはkick.com自身の内部API
 // （api/v2/...、Cookie/session_token前提）だけで、公式Public APIは通常のNode https直叩きで問題ない
 // （Twitchのhelix app tokenと同じ位置づけ）。
@@ -6699,7 +6759,6 @@ ipcMain.handle('drops:close', () => {
   return true;
 });
 
-ipcMain.handle('drops:read-progress', async () => readDropsProgress());
 
 ipcMain.handle('kick-drops:open', () => {
   ensureKickDropsView();
@@ -6782,16 +6841,58 @@ ipcMain.handle('layout:get-all', () => {
   };
 });
 
-ipcMain.handle('layout:auto-arrange', () => {
-  autoArrangeAllTiles();
-  return true;
+ipcMain.handle('layout:arrange', (_e, { kind, name } = {}) => arrangeTiles(kind, name));
+ipcMain.handle('layout:get-presets', () => listLayoutPresets());
+ipcMain.handle('layout:save-preset', (_e, name) => saveLayoutPreset(name));
+ipcMain.handle('layout:delete-preset', (_e, name) => {
+  store.set('layoutPresets', store.get('layoutPresets').filter((p) => p.name !== name));
+  return listLayoutPresets();
 });
+
+// コメント流し
+ipcMain.handle('comment-flow:get-config', () => store.get('commentFlow'));
+ipcMain.handle('comment-flow:set-config', (_e, partial) => {
+  const next = { ...store.get('commentFlow'), ...(partial || {}) };
+  store.set('commentFlow', next);
+  commentFlow.sync();
+  return next;
+});
+ipcMain.on('comment-flow:push', (_e, comment) => commentFlow.push(comment));
+
+// ドロップの確認・受け取り
+ipcMain.handle('drops-claim:get-config', () => store.get('dropsAutoClaim'));
+ipcMain.handle('drops-claim:set-config', (_e, partial) => {
+  const next = { ...store.get('dropsAutoClaim'), ...(partial || {}) };
+  store.set('dropsAutoClaim', next);
+  Object.keys(partial || {}).forEach((platform) => {
+    if (next[platform]) runDropsClaim(platform);
+  });
+  return next;
+});
+ipcMain.handle('drops-claim:run', (_e, platform) => runDropsClaim(platform === 'kick' ? 'kick' : 'twitch'));
 
 // タイルのドラッグ移動／端リサイズ：配信・チャットのBrowserView内に注入したプリロードから
 // mousedown/mouseup 時に送られてくる（高頻度なmousemoveはメインプロセス側のポーリングで処理するため、
 // ここは開始/終了の2イベントのみを受ける one-way の ipcMain.on）。
-ipcMain.on('tile-interaction:start', (_e, { channel, type, dir, screenX, screenY, origin }) => {
-  startTileInteraction(channel, type, dir, screenX, screenY, origin);
+ipcMain.on('tile-interaction:start', (e, { channel, type, dir, screenX, screenY, origin }) => {
+  // YouTubeの埋め込みiframe内のプリロードはチャンネル名を持たないことがあるため、その場合は送信元から特定する
+  let name = channel;
+  if (!name) {
+    for (const [c, entry] of streamViews) {
+      if (entry.streamView.webContents === e.sender) name = c;
+    }
+  }
+  startTileInteraction(name, type, dir, screenX, screenY, origin);
+});
+
+// YouTubeのiframeは後から読み込まれ、dom-ready時の送信が届かないため、iframe側から問い合わせてもらう
+ipcMain.on('tile-edge-config:request', (e) => {
+  for (const [channelName, entry] of streamViews) {
+    if (entry.streamView.webContents === e.sender) {
+      e.reply('tile-edge-config', streamEdgePayload(channelName));
+      return;
+    }
+  }
 });
 
 ipcMain.on('tile-interaction:move', (_e, { x, y }) => {
@@ -7337,12 +7438,15 @@ ipcMain.handle('chat-integration:stop-youtube-watch', () => {
   stopAllYoutubeChatWatch();
   return true;
 });
-// youtubeChatScraperPreload.js から送られてくる、取り込んだチャットメッセージをレンダラーへ中継する
-ipcMain.on('youtube-chat:message', (_e, payload) => {
-  notifyRenderer('youtube-chat:message', payload);
+ipcMain.handle('chat-integration:sync-kick-watch', (_e, channelNames) => {
+  syncKickChatWatch(Array.isArray(channelNames) ? channelNames : []);
+  return true;
+});
+ipcMain.handle('chat-integration:stop-kick-watch', () => {
+  stopAllKickChatWatch();
+  return true;
 });
 
-// 時系列統合モードからのチャット送信
 ipcMain.handle('chat-integration:send-message', async (_e, payload) => {
   const { channel, message } = payload || {};
   try {
@@ -7502,7 +7606,6 @@ ipcMain.handle('kick-auth:get-status', async () => {
 
 // 時系列統合モード（renderer側で直接Pusher WebSocketに接続する）用。CORSの影響を受けないよう、
 // チャンネル名→chatroom_idの解決だけメインプロセス側のNode https経由で行う。
-ipcMain.handle('kick:resolve-chatroom-id', (_e, channelName) => resolveKickChatroomId(channelName));
 
 // プラットフォーム横断の統一フィード（ロードマップ項目6）。手動更新ボタンからのみ呼ばれる（常時ポーリングなし）。
 ipcMain.handle('unified-feed:fetch', (_e, options) => fetchUnifiedFeed(options || {}));
@@ -7693,6 +7796,10 @@ ipcMain.handle('emotes:fetch', async (_e, channelName) => {
 });
 
 app.whenReady().then(() => {
+  // 配信サイト側のページが勝手にパスキーの認証ダイアログを出さないようにする（ウィンドウ作成より先に設定）
+  [PLATFORM_CONFIG.twitch.partition, PLATFORM_CONFIG.youtube.partition, KICK_PARTITION].forEach((partition) => {
+    session.fromPartition(partition).setPreloads([path.join(__dirname, 'passkeyGuardPreload.js')]);
+  });
   migrateLegacyPaymentBackendUrl();
   createMainWindow();
   // 前回終了時のチャンネルを復元。Drops自動追加/削除で追加されたチャンネルは
@@ -7727,6 +7834,8 @@ app.whenReady().then(() => {
     addChannel(c, { ...autoOpts, ...platformOpts });
   });
   syncDropsAutoWatcherState();
+  setTimeout(runEnabledDropsClaims, 30000);
+  setInterval(runEnabledDropsClaims, DROPS_CLAIM_INTERVAL_MS);
   syncAutoTuneInWatcherState();
   startStreamStartNotificationWatcher(); // 通知タブ刷新（2026-08-09）: 対象チャンネルの有無に関わらず常時起動
   startKickFollowedNotificationWatcher(); // 通知タブ刷新（2026-08-09）: Kickフォロー中チャンネルの配信開始検知（3分間隔）

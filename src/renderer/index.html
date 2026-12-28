@@ -93,23 +93,24 @@
          視覚的に分けている。Pro機能はpremiumUnlockedがfalseの間ロック表示になる
          （applyPremiumLockUiStatesで制御。ロック中はクリックでアンロック案内を表示するのみ）。 -->
     <div id="action-buttons">
-      <button id="layout-share-btn" class="action-btn" draggable="true" data-key="layout-share" title="チャンネル構成・タイル配置をURLで共有">🔗 共有</button>
-      <button id="drops-hub-btn" class="action-btn" draggable="true" data-key="drops-hub" title="Twitch/KickのDrops確認・進捗確認・自動追加設定">🎁 Drops</button>
-      <button id="emotes-btn" class="action-btn" draggable="true" data-key="emotes">⭐ スタンプ</button>
-      <button id="chat-integration-btn" class="action-btn" draggable="true" data-key="chat-integration">🗂 チャット統合</button>
-      <button id="zapping-btn" class="action-btn pro-btn" draggable="true" data-key="zapping" data-pro-feature="true">🎲 ザッピング<span class="pro-badge">PRO</span></button>
-      <button id="unified-feed-btn" class="action-btn pro-btn" draggable="true" data-key="unified-feed" data-pro-feature="true" title="フォロー中/登録中で現在配信中の配信者一覧・自動追加設定">📡 配信一覧<span class="pro-badge">PRO</span></button>
-      <button id="layout-auto-arrange-btn" class="action-btn" draggable="true" data-key="auto-arrange" title="タイルの位置・サイズを自動整列でリセット">🔲 自動整列</button>
-      <button id="settings-open-btn" class="action-btn" draggable="true" data-key="settings" title="環境設定">⚙ 環境設定</button>
+      <button id="layout-share-btn" class="action-btn" draggable="true" data-key="layout-share" title="チャンネル構成・タイル配置をURLで共有">共有</button>
+      <button id="drops-hub-btn" class="action-btn" draggable="true" data-key="drops-hub" title="Twitch/KickのDrops確認・進捗確認・自動追加設定">Drops</button>
+      <button id="emotes-btn" class="action-btn" draggable="true" data-key="emotes">スタンプ</button>
+      <button id="chat-integration-btn" class="action-btn" draggable="true" data-key="chat-integration">チャット統合</button>
+      <button id="comment-flow-btn" class="action-btn" draggable="true" data-key="comment-flow" title="コメントを配信画面の上に流す">コメント流し</button>
+      <button id="zapping-btn" class="action-btn pro-btn" draggable="true" data-key="zapping" data-pro-feature="true">ザッピング<span class="pro-badge">PRO</span></button>
+      <button id="unified-feed-btn" class="action-btn pro-btn" draggable="true" data-key="unified-feed" data-pro-feature="true" title="フォロー中/登録中で現在配信中の配信者一覧・自動追加設定">配信一覧<span class="pro-badge">PRO</span></button>
+      <button id="layout-auto-arrange-btn" class="action-btn" draggable="true" data-key="auto-arrange" title="配置の自動整列・配置の記憶">自動整列</button>
+      <button id="settings-open-btn" class="action-btn" draggable="true" data-key="settings" title="環境設定">環境設定</button>
     </div>
 
     <!-- 右端固定クラスタ（ドラッグ並び替え対象外）。縦3段で、一番下に常時表示の音量を置く。 -->
     <div id="fixed-right-buttons">
-      <button id="account-login-close-btn" class="hidden">🔐 ログイン画面を閉じる</button>
+      <button id="account-login-close-btn" class="hidden">ログイン画面を閉じる</button>
       <!-- Auto Tune-In用のTwitch OAuth連携画面（設定パネル内のボタンから開く）を閉じる／キャンセルする -->
-      <button id="twitch-auth-close-btn" class="hidden">🔐 連携をキャンセル</button>
+      <button id="twitch-auth-close-btn" class="hidden">連携をキャンセル</button>
       <!-- 音量ミキサーはボタン直下に垂れるfloating-dropdown（専用BrowserView）のため、実際の表示位置とズレないよう右端に配置 -->
-      <button id="volume-mixer-btn" title="配信ごとの音量調整">🔊 音量</button>
+      <button id="volume-mixer-btn" title="配信ごとの音量調整">音量</button>
     </div>
   </header>
 
@@ -138,7 +139,7 @@
   <div id="layout-share-panel" class="hidden">
     <div class="panel-content">
       <div class="panel-header">
-        <h3>🔗 レイアウトをURLで共有</h3>
+        <h3>レイアウトをURLで共有</h3>
         <button id="layout-share-close-btn">×</button>
       </div>
       <p class="note">個人設定・APIキーは含まれません。</p>
@@ -161,7 +162,6 @@
 
   <div id="chat-integration-panel" class="hidden">
     <div class="panel-header chat-integration-header">
-      <span class="chat-integration-icon" title="チャット統合">🗂</span>
       <!-- 2026-08-09追加: 「チャット統合」の文言に代えてワード検索欄を設置（全タブ統合の
            チャット本文をリアルタイムに検索・強調表示する。詳細はrenderer.js参照）。 -->
       <div class="chat-integration-search-wrap">
@@ -187,7 +187,7 @@
         type="button"
         title="チャット統合の設定（常時検知ワード・遡り中の自動更新停止）"
       >
-        ⚙
+        設定
       </button>
       <button id="chat-integration-close-btn" title="閉じる">×</button>
     </div>
@@ -198,8 +198,8 @@
     <div id="chat-integration-tabs" class="chat-integration-tabs"></div>
     <div id="chat-integration-timeline-wrap" class="chat-integration-timeline-wrap hidden">
       <div id="chat-integration-timeline" class="chat-integration-timeline"></div>
-      <button id="chat-integration-jump-bottom-btn" class="chat-integration-jump-bottom-btn hidden">↓ 最新へ</button>
-      <div id="chat-integration-timeline-lock-overlay" class="pro-lock-overlay hidden">🔒 有料会員限定機能です</div>
+      <button id="chat-integration-jump-bottom-btn" class="chat-integration-jump-bottom-btn hidden">最新へ</button>
+      <div id="chat-integration-timeline-lock-overlay" class="pro-lock-overlay hidden">有料会員限定機能です</div>
     </div>
     <div id="chat-integration-send-row" class="chat-integration-send-row hidden">
       <input id="chat-integration-send-input" type="text" placeholder="上のタブで選択中のチャンネルへ送信" />
@@ -207,9 +207,68 @@
     </div>
   </div>
 
+  <div id="comment-flow-panel" class="side-tool-panel hidden">
+    <div class="panel-content">
+      <div class="panel-header">
+        <h3>コメント流し</h3>
+        <button id="comment-flow-close-btn">×</button>
+      </div>
+      <label class="switch-row">
+        <input id="comment-flow-enabled" type="checkbox" class="switch-input" />
+        <span>コメントを配信画面の上に流す</span>
+      </label>
+      <h4>流す配信</h4>
+      <div id="comment-flow-channels" class="side-tool-list"></div>
+      <h4>流す場所</h4>
+      <select id="comment-flow-mode">
+        <option value="tile">それぞれの配信画面の上</option>
+        <option value="all">配信が置かれている領域全体</option>
+      </select>
+      <h4>表示する高さ</h4>
+      <select id="comment-flow-area">
+        <option value="1">全面</option>
+        <option value="0.5">上半分</option>
+        <option value="0.25">上4分の1</option>
+      </select>
+      <h4>速さ（画面を横切る秒数）<span id="comment-flow-duration-value" class="side-tool-value"></span></h4>
+      <input id="comment-flow-duration" type="range" min="3" max="15" step="0.5" />
+      <h4>文字の大きさ<span id="comment-flow-size-value" class="side-tool-value"></span></h4>
+      <input id="comment-flow-size" type="range" min="12" max="64" step="1" />
+      <h4>不透明度<span id="comment-flow-opacity-value" class="side-tool-value"></span></h4>
+      <input id="comment-flow-opacity" type="range" min="20" max="100" step="5" />
+      <div class="group">
+        <button id="comment-flow-test-btn">テストコメントを流す</button>
+      </div>
+      <p class="note">配信者のアイコンとコメント本文が流れます。チャット欄を閉じていても流れます。</p>
+    </div>
+  </div>
+
+  <div id="arrange-panel" class="side-tool-panel hidden">
+    <div class="panel-content">
+      <div class="panel-header">
+        <h3>自動整列</h3>
+        <button id="arrange-close-btn">×</button>
+      </div>
+      <div class="side-tool-buttons">
+        <button id="arrange-fit-btn">ぴったり整列（余白をなくす）</button>
+        <button id="arrange-last-btn">以前の配置に戻す</button>
+        <button id="arrange-grid-btn">均等に分割</button>
+      </div>
+      <p class="note">「以前の配置」は、同じ枚数の時に最後に手で動かした配置です。</p>
+      <div class="settings-divider"></div>
+      <h4>プリセット</h4>
+      <div id="arrange-preset-list" class="side-tool-list"></div>
+      <div class="group">
+        <input id="arrange-preset-name" type="text" maxlength="30" placeholder="プリセット名" />
+        <button id="arrange-preset-save-btn">現在の配置を保存</button>
+      </div>
+      <div id="arrange-status" class="note"></div>
+    </div>
+  </div>
+
   <div id="zapping-modal" class="hidden">
     <div class="modal-content">
-      <h2>🎲 ランダム自動切換え（ザッピング）</h2>
+      <h2>ランダム自動切換え（ザッピング）</h2>
       <div id="zapping-body">
         <p class="note">10〜30秒間隔で自動切換え。すべて空欄で条件なしで開始できます。詳細は「使い方/注記」参照。</p>
         <div class="group">
@@ -238,7 +297,7 @@
           <button id="zapping-skip-btn" disabled>次へ</button>
           <button id="zapping-stop-btn" disabled>停止</button>
         </div>
-        <div id="zapping-lock-overlay" class="pro-lock-overlay hidden">🔒 有料会員限定機能です</div>
+        <div id="zapping-lock-overlay" class="pro-lock-overlay hidden">有料会員限定機能です</div>
       </div>
       <div class="modal-actions">
         <button id="zapping-close-btn">閉じる</button>
@@ -246,7 +305,7 @@
     </div>
   </div>
 
-  <!-- 「📡 配信一覧」は独立BrowserWindow方式（src/renderer/stream-check-window/配下、
+  <!-- 「配信一覧」は独立BrowserWindow方式（src/renderer/stream-check-window/配下、
        main.jsのcreateStreamCheckWindow）へ完全移行済み（段階A〜D）。旧オーバーレイパネル基盤への
        移植版（src/renderer/overlay-panel/配下のmountUnifiedFeed()等）は段階Dで撤去済み。
        ヘッダーの #unified-feed-btn 自体はこちらに残しており、クリックで
@@ -256,14 +315,18 @@
        Pro限定を継続する（renderer.jsのapplyPremiumLockUiStates/premiumUnlockedガード参照）。 -->
   <div id="drops-hub-modal" class="hidden">
     <div class="modal-content">
-      <h2>🎁 Drops</h2>
+      <h2>Drops</h2>
       <p class="note">Twitch/KickのDropsページ表示、進捗確認、自動追加/削除の設定をまとめて操作できます。</p>
 
       <h3>Twitch Drops</h3>
       <div class="group">
         <button id="drops-hub-twitch-toggle-btn">Twitch Dropsを開く</button>
-        <button id="drops-hub-progress-btn" disabled>進捗を確認</button>
+        <button id="drops-hub-progress-btn">進捗確認・受け取り</button>
       </div>
+      <label class="switch-row">
+        <input id="drops-claim-twitch-toggle" type="checkbox" class="switch-input" />
+        <span>完了したドロップを自動で受け取る（5分ごと）</span>
+      </label>
       <div id="drops-hub-progress-result" class="note"></div>
 
       <div class="settings-divider"></div>
@@ -271,7 +334,14 @@
       <h3>Kick Drops</h3>
       <div class="group">
         <button id="drops-hub-kick-toggle-btn">Kick Dropsを開く</button>
+        <button id="drops-hub-kick-claim-btn">今すぐ受け取り</button>
       </div>
+      <label class="switch-row">
+        <input id="drops-claim-kick-toggle" type="checkbox" class="switch-input" />
+        <span>完了した報酬を自動で受け取る（5分ごと）</span>
+      </label>
+      <div id="drops-claim-kick-result" class="note"></div>
+      <p class="note">自動受け取りは非公式の操作です（詳細は「使い方 / 注記」参照）。</p>
 
       <div class="settings-divider"></div>
 
@@ -285,7 +355,7 @@
           <button id="drops-auto-add-btn">追加</button>
         </div>
         <div id="drops-auto-status" class="note"></div>
-        <div id="drops-auto-lock-overlay" class="pro-lock-overlay hidden">🔒 有料会員限定機能です</div>
+        <div id="drops-auto-lock-overlay" class="pro-lock-overlay hidden">有料会員限定機能です</div>
       </div>
 
       <div class="modal-actions">
@@ -385,5 +455,6 @@
   <div id="tile-info-bars"></div>
 
   <script src="renderer.js"></script>
+  <script src="side-tools.js"></script>
 </body>
 </html>

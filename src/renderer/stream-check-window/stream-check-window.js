@@ -607,7 +607,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let remainingMs = MANUAL_REFRESH_COOLDOWN_MS;
     manualRefreshCooldownActive = true;
     refreshBtn.disabled = true;
-    refreshBtn.textContent = `🔄 更新 (${Math.ceil(remainingMs / 1000)}s)`;
+    refreshBtn.textContent = `更新 (${Math.ceil(remainingMs / 1000)}s)`;
     manualRefreshCooldownTimer = setInterval(() => {
       remainingMs -= 1000;
       if (remainingMs <= 0) {
@@ -617,7 +617,7 @@ document.addEventListener('DOMContentLoaded', () => {
         refreshBtn.disabled = false;
         refreshBtn.textContent = refreshBtnDefaultLabel;
       } else {
-        refreshBtn.textContent = `🔄 更新 (${Math.ceil(remainingMs / 1000)}s)`;
+        refreshBtn.textContent = `更新 (${Math.ceil(remainingMs / 1000)}s)`;
       }
     }, 1000);
   }
@@ -809,7 +809,7 @@ document.addEventListener('DOMContentLoaded', () => {
       targetsListEl.textContent = '';
       const empty = document.createElement('div');
       empty.className = 'stream-check-target-empty';
-      empty.textContent = '「🔄 全フォロー/登録一覧を読み込む」を押してください';
+      empty.textContent = '「全フォロー/登録一覧を読み込む」を押してください';
       targetsListEl.appendChild(empty);
       return;
     }

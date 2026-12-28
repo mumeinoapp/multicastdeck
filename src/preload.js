@@ -18,7 +18,6 @@ contextBridge.exposeInMainWorld('api', {
 
   openDrops: () => ipcRenderer.invoke('drops:open'),
   closeDrops: () => ipcRenderer.invoke('drops:close'),
-  readDropsProgress: () => ipcRenderer.invoke('drops:read-progress'),
 
   openKickDrops: () => ipcRenderer.invoke('kick-drops:open'),
   closeKickDrops: () => ipcRenderer.invoke('kick-drops:close'),
@@ -127,7 +126,20 @@ contextBridge.exposeInMainWorld('api', {
   closeAccountLogin: () => ipcRenderer.invoke('accounts:close-login'),
   verifyAllAccounts: () => ipcRenderer.invoke('accounts:verify-all'),
 
-  autoArrangeTiles: () => ipcRenderer.invoke('layout:auto-arrange'),
+  // 自動整列（kind: 'fit' | 'last' | 'grid' | 'preset'）とプリセット
+  arrangeTiles: (kind, name) => ipcRenderer.invoke('layout:arrange', { kind, name }),
+  getLayoutPresets: () => ipcRenderer.invoke('layout:get-presets'),
+  saveLayoutPreset: (name) => ipcRenderer.invoke('layout:save-preset', name),
+  deleteLayoutPreset: (name) => ipcRenderer.invoke('layout:delete-preset', name),
+  // コメント流し
+  getCommentFlowConfig: () => ipcRenderer.invoke('comment-flow:get-config'),
+  setCommentFlowConfig: (partial) => ipcRenderer.invoke('comment-flow:set-config', partial),
+  pushComment: (comment) => ipcRenderer.send('comment-flow:push', comment),
+  // ドロップの確認・受け取り
+  getDropsClaimConfig: () => ipcRenderer.invoke('drops-claim:get-config'),
+  setDropsClaimConfig: (partial) => ipcRenderer.invoke('drops-claim:set-config', partial),
+  runDropsClaim: (platform) => ipcRenderer.invoke('drops-claim:run', platform),
+  onDropsClaimResult: (cb) => ipcRenderer.on('drops-claim:result', (_e, payload) => cb(payload)),
   // BrowserViewに覆われない隙間でマウスを離した場合の保険（通常は各BrowserView内のプリロードが処理する）
   endTileInteraction: () => ipcRenderer.invoke('layout:interaction-end'),
   // タイル情報帯（#tile-info-bars、BrowserViewではなくホストウィンドウ自身のHTML）からの
@@ -177,7 +189,10 @@ contextBridge.exposeInMainWorld('api', {
   stopYoutubeChatWatch: () => ipcRenderer.invoke('chat-integration:stop-youtube-watch'),
   onYoutubeChatMessage: (cb) => ipcRenderer.on('youtube-chat:message', (_e, payload) => cb(payload)),
   sendTimelineMessage: (channel, message) => ipcRenderer.invoke('chat-integration:send-message', { channel, message }),
-  resolveKickChatroomId: (channel) => ipcRenderer.invoke('kick:resolve-chatroom-id', channel),
+  syncKickChatWatch: (channelNames) => ipcRenderer.invoke('chat-integration:sync-kick-watch', channelNames),
+  stopKickChatWatch: () => ipcRenderer.invoke('chat-integration:stop-kick-watch'),
+  onKickChatMessage: (cb) => ipcRenderer.on('kick-chat:message', (_e, payload) => cb(payload)),
+  onKickChatError: (cb) => ipcRenderer.on('kick-chat:error', (_e, payload) => cb(payload)),
 
   onChannelLoadError: (cb) => ipcRenderer.on('channel:load-error', (_e, payload) => cb(payload)),
   onDropsLoadError: (cb) => ipcRenderer.on('drops:load-error', (_e, payload) => cb(payload)),

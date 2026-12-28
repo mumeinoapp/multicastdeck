@@ -128,12 +128,12 @@ async function refreshChips() {
     chip.innerHTML = `
       ${isYoutube ? '<span class="platform-badge" title="YouTube">▶️</span>' : ''}
       ${isKick ? '<span class="platform-badge" title="Kick">🟢</span>' : ''}
-      <span class="chip-name-wrap"><span class="chip-name">${name}</span></span>
-      ${autoGame ? `<span class="auto-badge" title="Drops自動追加（対象ゲーム: ${autoGame}）">🎯</span>` : ''}
+      <span class="chip-name-wrap"><span class="chip-name">${escapeHtml(name)}</span></span>
+      ${autoGame ? `<span class="auto-badge" title="Drops自動追加（対象ゲーム: ${escapeHtml(autoGame)}）">🎯</span>` : ''}
       ${isTuneInAdded ? '<span class="auto-badge" title="フォロー配信者の自動追加">🔁</span>' : ''}
       ${isZapping ? '<span class="zapping-badge" title="ザッピング中のタイル">🎲</span>' : ''}
-      ${chatToggleDisabled ? '' : `<span class="chat-toggle${hidden ? ' active' : ''}" data-name="${name}" title="チャット表示の切り替え（このチャンネルだけ配信映像のみにする）">${hidden ? '🔇' : '💬'}</span>`}
-      <span class="remove" data-name="${name}">×</span>
+      ${chatToggleDisabled ? '' : `<span class="chat-toggle${hidden ? ' active' : ''}" data-name="${escapeHtml(name)}" title="チャット表示の切り替え（このチャンネルだけ配信映像のみにする）">${hidden ? '🔇' : '💬'}</span>`}
+      <span class="remove" data-name="${escapeHtml(name)}">×</span>
     `;
     channelChips.appendChild(chip);
   });
@@ -201,19 +201,23 @@ function applyStreamMetaToChips() {
       chip.removeAttribute('title');
       return;
     }
-    const compactViewers =
-      info.viewerCount >= 10000
+    // YouTubeは視聴者数が取れない（viewerCountがundefined）。ここで例外になると、後続のチップと
+    // タイル情報帯がすべて更新されなくなるため、値がある時だけ表示する。
+    const hasViewerCount = typeof info.viewerCount === 'number' && Number.isFinite(info.viewerCount);
+    const compactViewers = !hasViewerCount
+      ? ''
+      : info.viewerCount >= 10000
         ? `${(info.viewerCount / 10000).toFixed(1)}万`
         : info.viewerCount.toLocaleString();
     const elapsed = formatElapsedStreamTime(info.startedAt);
     if (badge) {
-      badge.textContent = `👁 ${compactViewers}${elapsed ? ` ・⏱${elapsed}` : ''}`;
+      badge.textContent = [hasViewerCount ? `👁 ${compactViewers}` : '', elapsed ? `⏱${elapsed}` : ''].filter(Boolean).join(' ・');
       badge.classList.remove('pending');
     }
     const detailParts = [];
     if (info.title) detailParts.push(info.title);
     if (info.gameName) detailParts.push(`カテゴリ: ${info.gameName}`);
-    detailParts.push(`視聴者数: ${info.viewerCount.toLocaleString()}人`);
+    if (hasViewerCount) detailParts.push(`視聴者数: ${info.viewerCount.toLocaleString()}人`);
     if (elapsed) detailParts.push(`配信時間: ${elapsed}`);
     const detail = detailParts.join('\n');
     chip.title = detail;
@@ -536,7 +540,15 @@ async function restoreActionButtonOrder() {
     const btn = byKey.get(key);
     if (btn) actionButtonsContainer.appendChild(btn);
   });
-  // 保存済み順序に含まれていない（アップデートで新規追加された）ボタンは末尾に残る
+  // 保存済み順序に無い（アップデートで追加された）ボタンは、先頭に残ってしまうので上段の右端へ移す。
+  // こうすると、今まで置いていたボタンの段と列は変わらない。
+  const topRowEnd = Math.ceil(buttons.length / 2) - 1;
+  buttons
+    .filter((b) => !order.includes(b.dataset.key))
+    .forEach((b) => {
+      const others = Array.from(actionButtonsContainer.querySelectorAll('.action-btn')).filter((x) => x !== b);
+      actionButtonsContainer.insertBefore(b, others[topRowEnd] || null);
+    });
 }
 
 function setupActionButtonsDragReorder() {
@@ -800,7 +812,6 @@ dropsHubTwitchToggleBtn.addEventListener('click', async () => {
   if (dropsOpen) {
     await window.api.closeDrops();
     dropsOpen = false;
-    dropsHubProgressResult.textContent = '';
   } else {
     await window.api.openDrops();
     dropsOpen = true;
@@ -808,20 +819,56 @@ dropsHubTwitchToggleBtn.addEventListener('click', async () => {
   updateDropsHubBtnLabel();
 });
 
-// 「確認操作をした時だけ」DOM読み取りを実行する（常時監視はしない設計）
-dropsHubProgressBtn.addEventListener('click', async () => {
-  dropsHubProgressResult.textContent = '読み取り中...';
-  const result = await window.api.readDropsProgress();
-  if (result.error) {
-    dropsHubProgressResult.textContent = `取得失敗（非公式機能のため仕様変更の影響の可能性）: ${result.error}`;
-    return;
+// ドロップの確認・受け取り（非表示のページで実行するため、Dropsページを開いていなくてもよい）
+const dropsClaimTwitchToggle = document.getElementById('drops-claim-twitch-toggle');
+const dropsClaimKickToggle = document.getElementById('drops-claim-kick-toggle');
+const dropsClaimKickResult = document.getElementById('drops-claim-kick-result');
+const dropsHubKickClaimBtn = document.getElementById('drops-hub-kick-claim-btn');
+
+/** 確認結果を複数行の文章にする */
+function describeDropsResult(result) {
+  if (!result.ok) return `取得できませんでした: ${result.error}`;
+  if (result.loggedOut) return '未ログインです。環境設定のアカウント連携からログインしてください。';
+  const lines = [];
+  if (result.claimed) lines.push(`${result.claimed}件を受け取りました`);
+  if (result.remaining) lines.push(`受け取りボタンが${result.remaining}件残っています。ページを開いて確認してください`);
+  result.progress.forEach((p) => {
+    lines.push(`${p.label || '進行中'}: ${Math.round((p.now / p.max) * 100)}%`);
+  });
+  if (!lines.length) lines.push('受け取れるもの・進行中のものはありません');
+  return lines.join('\n');
+}
+
+function showDropsResult(platform, result) {
+  const target = platform === 'kick' ? dropsClaimKickResult : dropsHubProgressResult;
+  target.style.whiteSpace = 'pre-line';
+  target.textContent = describeDropsResult(result);
+  if (result.ok && result.claimed) {
+    setStatusBanner(`${platform === 'kick' ? 'Kick' : 'Twitch'}の報酬を${result.claimed}件受け取りました`);
   }
-  if (!result.count) {
-    dropsHubProgressResult.textContent = '進捗バーが見つかりませんでした。Dropsページの表示状態をご確認ください。';
-    return;
+}
+
+window.api.onDropsClaimResult(({ platform, ...result }) => showDropsResult(platform, result));
+
+async function runDropsClaimNow(platform, button, target) {
+  button.disabled = true;
+  target.textContent = '確認中...（数十秒かかることがあります）';
+  try {
+    showDropsResult(platform, await window.api.runDropsClaim(platform));
+  } finally {
+    button.disabled = false;
   }
-  const first = result.items[0];
-  dropsHubProgressResult.textContent = `進捗: ${first.valueNow ?? '?'} / ${first.valueMax ?? '?'}（${result.count}件検出）`;
+}
+
+dropsHubProgressBtn.addEventListener('click', () => runDropsClaimNow('twitch', dropsHubProgressBtn, dropsHubProgressResult));
+dropsHubKickClaimBtn.addEventListener('click', () => runDropsClaimNow('kick', dropsHubKickClaimBtn, dropsClaimKickResult));
+dropsClaimTwitchToggle.addEventListener('change', () =>
+  window.api.setDropsClaimConfig({ twitch: dropsClaimTwitchToggle.checked })
+);
+dropsClaimKickToggle.addEventListener('change', () => window.api.setDropsClaimConfig({ kick: dropsClaimKickToggle.checked }));
+window.api.getDropsClaimConfig().then((config) => {
+  dropsClaimTwitchToggle.checked = !!config.twitch;
+  dropsClaimKickToggle.checked = !!config.kick;
 });
 
 // KickのDrops&報酬（インベントリ）ページ。Twitch版と同様、実ページをそのまま表示するのみで
@@ -839,15 +886,14 @@ dropsHubKickToggleBtn.addEventListener('click', async () => {
 
 function updateDropsHubBtnLabel() {
   if (dropsOpen) {
-    dropsHubBtn.textContent = '🎁 Twitch Drops を閉じる';
+    dropsHubBtn.textContent = 'Twitch Drops を閉じる';
   } else if (kickDropsOpen) {
-    dropsHubBtn.textContent = '🎁 Kick Drops を閉じる';
+    dropsHubBtn.textContent = 'Kick Drops を閉じる';
   } else {
-    dropsHubBtn.textContent = '🎁 Drops';
+    dropsHubBtn.textContent = 'Drops';
   }
-  dropsHubTwitchToggleBtn.textContent = dropsOpen ? 'Twitch Dropsを閉じる（またはヘッダーの🎁から）' : 'Twitch Dropsを開く';
-  dropsHubKickToggleBtn.textContent = kickDropsOpen ? 'Kick Dropsを閉じる（またはヘッダーの🎁から）' : 'Kick Dropsを開く';
-  dropsHubProgressBtn.disabled = !dropsOpen;
+  dropsHubTwitchToggleBtn.textContent = dropsOpen ? 'Twitch Dropsを閉じる（またはヘッダーのDropsボタンから）' : 'Twitch Dropsを開く';
+  dropsHubKickToggleBtn.textContent = kickDropsOpen ? 'Kick Dropsを閉じる（またはヘッダーのDropsボタンから）' : 'Kick Dropsを開く';
 }
 updateDropsHubBtnLabel();
 
@@ -973,7 +1019,7 @@ function refreshEmoteChannelOptions() {
   // Kickのスタンプ取得は今回のスコープ外のため、選択肢から除外する
   emotesChannelSelect.innerHTML = currentChannels
     .filter((c) => currentChannelPlatforms[c] !== 'kick')
-    .map((c) => `<option value="${c}">${c}</option>`)
+    .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
     .join('');
 }
 
@@ -1154,13 +1200,15 @@ async function openAccountLogin(platform) {
     chatIntegrationPanel,
     document.getElementById('layout-share-panel'),
     document.getElementById('drops-hub-modal'),
+    document.getElementById('comment-flow-panel'),
+    document.getElementById('arrange-panel'),
   ].forEach((el) => el.classList.add('hidden'));
   // 配信チェック（統一フィード）は2026-08-08にオーバーレイパネル基盤へ移植済み。開いていれば
   // 閉じる（パネル側BrowserViewの取り外し・自動更新タイマーの停止はメインプロセス側と
   // overlay-panel.js側で完結する）。
   await window.api.closeOverlayPanel();
   await window.api.hideChatIntegrationTab();
-  disconnectIrc();
+  syncChatSources();
   await window.api.closeAllSidePanels();
   closeVolumeMixerDropdown();
   accountLoginCloseBtn.classList.remove('hidden');
@@ -1241,9 +1289,9 @@ function renderDropsAutoList() {
     const row = document.createElement('div');
     row.className = 'drops-auto-row';
     row.innerHTML = `
-      <span class="drops-auto-game-name">${gameName}</span>
+      <span class="drops-auto-game-name">${escapeHtml(gameName)}</span>
       <span class="drops-auto-max">最大${maxTiles}枠</span>
-      <span class="remove" data-name="${gameName}">×</span>
+      <span class="remove" data-name="${escapeHtml(gameName)}">×</span>
     `;
     row.querySelector('.remove').addEventListener('click', async () => {
       // 依頼#15でDrops自動追加/削除をPro限定の配信チェックパネルから無料の
@@ -1314,7 +1362,7 @@ twitchAuthCloseBtn.addEventListener('click', async () => {
 });
 
 window.api.onAutoTuneInAuthLost(() => {
-  setStatusBanner('Twitchとの連携が切れました。「📡 フィード」パネルから再連携してください（フォロー配信者の自動追加は停止しています）。');
+  setStatusBanner('Twitchとの連携が切れました。「フィード」パネルから再連携してください（フォロー配信者の自動追加は停止しています）。');
 });
 
 // ---- Kickアカウント連携（OAuth 2.1 + PKCE） ----
@@ -1557,7 +1605,8 @@ function setupVolumeMixerDropdown(btn) {
     const rect = btn.getBoundingClientRect();
     const ROW_HEIGHT = 30; // floating-dropdown.css .volume-row のpadding込み実測相当
     const width = 190;
-    const height = Math.min(260, Math.max(ROW_HEIGHT, rowCount * ROW_HEIGHT));
+    // +2は枠線の分。足りないと行が収まっていてもスクロールバーが出る
+    const height = Math.min(260, Math.max(ROW_HEIGHT, rowCount * ROW_HEIGHT) + 2);
     return {
       x: Math.max(0, rect.right - width),
       y: rect.bottom + 2,
@@ -1701,16 +1750,8 @@ function setChatIntegrationMode(mode, persist = true) {
   chatIntegrationTabs.classList.toggle('timeline-mode', mode === 'timeline');
   chatIntegrationTimelineWrap.classList.toggle('hidden', mode !== 'timeline');
   chatIntegrationSendRow.classList.toggle('hidden', mode !== 'timeline');
-  // タブモードから戻ってきた際、実際のスクロール位置と無関係にボタンが表示されたまま
-  // 残ることがあるため、timelineモードに入るたびに現在位置で判定し直す。
-  // 段階F追加: 併せてchatTimelineFollowBottom（自動追従状態）もこの時点の実際の位置で
-  // 同期しておく（不整合があると、切替直後の1通目でappendTimelineMessage側の追従判定が
-  // 実際のスクロール位置と食い違ってしまうため）。
-  if (mode === 'timeline') {
-    const nearBottom = isChatTimelineNearBottom();
-    chatIntegrationJumpBottomBtn.classList.toggle('hidden', nearBottom);
-    chatTimelineFollowBottom = nearBottom;
-  }
+  // 全タブ統合に入るたびに最新の位置から追従を始める
+  if (mode === 'timeline') scrollChatTimelineToBottom();
   // #8対応: 再起動後も選択中のモードを維持できるよう永続化する。
   if (persist) window.api.setAllSettings({ chatIntegrationMode: mode });
 }
@@ -1731,14 +1772,12 @@ function isChatTimelineNearBottom() {
   );
 }
 
-// 段階F追加: 「自動追従（最新チャットに追いつき続ける）」の意図を明示的な状態として保持する。
-// 元々は毎回scrollHeight等から都度計算していたが、絵文字・クリップサムネイル用<img>が
-// メッセージ追加後に非同期で読み込まれて行の高さが変わると、スクロール位置とscrollHeightの
-// ずれがCHAT_TIMELINE_BOTTOM_THRESHOLDを超えてしまい、ユーザーが一切操作していないのに
-// 「自動追従が効かなくなる」不具合があった。プログラム側でscrollTopを書き換えた直後の
-// scrollイベントで誤って「追従OFF」と判定しないよう、isAutoScrollingChatTimelineで区別する。
+// 「自動追従（最新チャットに追いつき続ける）」の状態。
+// 以前はscrollイベント時点の位置から毎回判定していたが、scrollイベントは非同期に届くため、
+// チャットの流れが速いと「スクロール後に次の行が追加されてから判定」となり、何も操作して
+// いないのに追従が外れていた。追従を外すのはユーザー自身が上へ操作した時だけにする。
 let chatTimelineFollowBottom = true;
-let isAutoScrollingChatTimeline = false;
+let chatTimelinePointerDown = false; // スクロールバーのドラッグ・範囲選択中
 
 // 2026-08-09追加（元依頼: 「チャットを遡った時チャットの更新を止める設定」）:
 // chatScrollLockEnabled=trueかつ遡っている間(chatTimelineFollowBottom=false)は、新着メッセージを
@@ -1750,43 +1789,58 @@ let chatScrollLockBuffer = [];
 
 /** タイムラインを最下部（最新のチャット表示位置）まで即座にスクロールし、ジャンプボタンを隠す */
 function scrollChatTimelineToBottom() {
-  isAutoScrollingChatTimeline = true;
+  chatTimelineFollowBottom = true;
   // 遡り中に溜めていたメッセージがあれば、実際にスクロールする前にDOMへ反映しておく
   // （反映後に高さが変わるため、scrollTop = scrollHeight は反映後の値で行う必要がある）。
   flushChatScrollLockBuffer();
   chatIntegrationTimeline.scrollTop = chatIntegrationTimeline.scrollHeight;
-  chatTimelineFollowBottom = true;
   chatIntegrationJumpBottomBtn.classList.add('hidden');
-  // scrollイベントはブラウザによって非同期に発火するため、次のタスクまでプログラム操作中の
-  // フラグを立てておき、その間にscrollハンドラが「ユーザーが上にスクロールした」と誤判定
-  // しないようにする。
-  setTimeout(() => {
-    isAutoScrollingChatTimeline = false;
-  }, 0);
 }
 
-// スクロール位置が一番下ではなく少しでも上になっている場合は「↓ 最新へ」ボタンを表示し、
-// クリックひとつで最新のチャット表示位置（一番下）まで戻れるようにする。
-// プログラム側の自動スクロール中(isAutoScrollingChatTimeline)はユーザー操作ではないため、
-// chatTimelineFollowBottomの状態自体は変更しない（ボタン表示の即時反映だけ行う）。
+/** ユーザーが過去ログ側へ操作した時に追従を止める（スクロールできる量が無い間は止めない） */
+function releaseChatTimelineFollow() {
+  if (chatIntegrationTimeline.scrollHeight <= chatIntegrationTimeline.clientHeight) return;
+  chatTimelineFollowBottom = false;
+  chatIntegrationJumpBottomBtn.classList.remove('hidden');
+}
+
+chatIntegrationTimeline.addEventListener('wheel', (e) => {
+  if (e.deltaY < 0) releaseChatTimelineFollow();
+}, { passive: true });
+chatIntegrationTimeline.tabIndex = 0;
+chatIntegrationTimeline.addEventListener('keydown', (e) => {
+  if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) releaseChatTimelineFollow();
+});
+chatIntegrationTimeline.addEventListener('pointerdown', () => {
+  chatTimelinePointerDown = true;
+});
+window.addEventListener('pointerup', () => {
+  chatTimelinePointerDown = false;
+});
+window.addEventListener('blur', () => {
+  chatTimelinePointerDown = false;
+});
+
+// 一番下に戻ったら追従を再開する。上へ動かしている最中かどうかは、押下中（スクロールバーの
+// ドラッグ等）の場合だけ位置から判定する。
+let chatTimelineLastScrollTop = 0;
 chatIntegrationTimeline.addEventListener('scroll', () => {
   const nearBottom = isChatTimelineNearBottom();
-  chatIntegrationJumpBottomBtn.classList.toggle('hidden', nearBottom);
-  if (!isAutoScrollingChatTimeline) {
-    const wasFollowingBottom = chatTimelineFollowBottom;
-    chatTimelineFollowBottom = nearBottom;
-    // ユーザー自身のスクロール操作で最下部に戻ってきた場合も、遡っている間に溜まっていた
-    // メッセージをここで反映する（「↓ 最新へ」ボタンのクリックを経由しないケースのため）。
-    // 2026-08-09修正: 以前はflushChatScrollLockBuffer()のみ呼んでいたが、それだと反映した
-    // 分だけ実際のコンテンツ下端が伸びてもscrollTopを合わせ直さないため、見た目は「最下部に
-    // 着いた」つもりでも実際には反映分だけ下に取りこぼしが残る（「↓最新へ」ボタンも
-    // 再表示されないため気づけない）ズレが起きていた。scrollChatTimelineToBottom()は内部で
-    // 同じflushChatScrollLockBuffer()を呼んだ上で確実に最下部までスナップし直すため、
-    // こちらに置き換えて完全に追いつかせる。
-    if (nearBottom && !wasFollowingBottom) scrollChatTimelineToBottom();
+  // 解除中の再開は、下へ動かして最下部に着いた時だけ（上へ動かした直後は最下部の近くにいるため）
+  const movedDown = chatIntegrationTimeline.scrollTop > chatTimelineLastScrollTop;
+  chatTimelineLastScrollTop = chatIntegrationTimeline.scrollTop;
+  if (nearBottom && (chatTimelineFollowBottom || movedDown)) {
+    if (!chatTimelineFollowBottom) scrollChatTimelineToBottom();
+    chatIntegrationJumpBottomBtn.classList.add('hidden');
+  } else if (chatTimelinePointerDown) {
+    releaseChatTimelineFollow();
   }
 });
 chatIntegrationJumpBottomBtn.addEventListener('click', scrollChatTimelineToBottom);
+// パネルの開閉・ウィンドウのサイズ変更で表示領域の高さが変わっても、追従中は最下部に保つ
+new ResizeObserver(() => {
+  if (chatTimelineFollowBottom) scrollChatTimelineToBottom();
+}).observe(chatIntegrationTimeline);
 
 /** 時系列統合モードの送信欄から、上のタブで選択中のチャンネルへメッセージを送る */
 async function sendTimelineChatMessage() {
@@ -1891,24 +1945,20 @@ chatIntegrationBtn.addEventListener('click', async () => {
   chatWatchWords = watchWords || [];
   chatScrollLockEnabled = !!scrollLock;
   await renderChatIntegrationTabs();
-  if (chatIntegrationMode === 'timeline' && premiumUnlocked) {
-    connectIrc();
-    syncYoutubeChatWatch();
-    connectKickPusher();
-  }
+  if (isTimelineActive()) startChatTimeline();
 });
 
 chatIntegrationCloseBtn.addEventListener('click', async () => {
   chatIntegrationPanel.classList.add('hidden');
   await window.api.hideChatIntegrationTab();
-  stopTimelineIntegration();
+  syncChatSources();
   await window.api.closeSidePanel('chat-integration');
 });
 
 chatIntegrationModeTabBtn.addEventListener('click', async () => {
   if (chatIntegrationMode === 'tab') return;
-  stopTimelineIntegration();
   setChatIntegrationMode('tab');
+  syncChatSources();
   await renderChatIntegrationTabs();
 });
 
@@ -1918,11 +1968,7 @@ chatIntegrationModeTimelineBtn.addEventListener('click', async () => {
   if (chatIntegrationMode === 'timeline') return;
   await window.api.hideChatIntegrationTab();
   setChatIntegrationMode('timeline');
-  if (premiumUnlocked) {
-    connectIrc();
-    syncYoutubeChatWatch();
-    connectKickPusher();
-  }
+  if (isTimelineActive()) startChatTimeline();
 });
 
 document.getElementById('chat-integration-timeline-lock-overlay')?.addEventListener('click', () => {
@@ -1930,20 +1976,47 @@ document.getElementById('chat-integration-timeline-lock-overlay')?.addEventListe
 });
 
 function refreshChatIntegrationIfOpen() {
+  syncChatSources();
   if (chatIntegrationPanel.classList.contains('hidden')) return;
   renderChatIntegrationTabs();
-  if (chatIntegrationMode === 'timeline' && premiumUnlocked) {
-    syncIrcChannels();
-    syncYoutubeChatWatch();
-    syncKickChatrooms();
-  }
 }
 
-/** 時系列統合モードを離れる/パネルを閉じる際に、Twitch IRC・YouTube裏読み込み・Kick Pusher全てを止める */
-function stopTimelineIntegration() {
-  disconnectIrc();
-  window.api.stopYoutubeChatWatch();
-  disconnectKickPusher();
+/** 全タブ統合のタイムラインを今まさに表示しているか */
+function isTimelineActive() {
+  return premiumUnlocked && chatIntegrationMode === 'timeline' && !chatIntegrationPanel.classList.contains('hidden');
+}
+
+/** チャットの受信が必要か（全タブ統合の表示中、またはコメント流しがON） */
+function isChatSourceNeeded() {
+  return isTimelineActive() || isCommentFlowEnabled();
+}
+
+/** Twitch IRC・Kick Pusher・YouTube取り込みを、今の状況に合わせて開始/停止/同期する */
+function syncChatSources() {
+  if (!isChatSourceNeeded()) {
+    disconnectIrc();
+    window.api.stopKickChatWatch();
+    window.api.stopYoutubeChatWatch();
+    return;
+  }
+  connectIrc();
+  syncIrcChannels();
+  syncKickChatWatch();
+  syncYoutubeChatWatch();
+}
+
+// YouTubeの動画IDは追加後に非同期で確定するため、定期的にも同期し直す
+setInterval(() => {
+  if (isChatSourceNeeded()) syncChatSources();
+}, 10000);
+
+/** 全タブ統合を開いた時にタイムラインを空にして受信を始める */
+function startChatTimeline() {
+  chatIntegrationTimeline.innerHTML = '';
+  chatScrollLockBuffer = [];
+  updateChatScrollLockPendingBadge();
+  scrollChatTimelineToBottom();
+  syncChatSources();
 }
 
 // ---- 時系列統合モードの実体: Twitch IRC 匿名WebSocket接続 ----
@@ -1954,12 +2027,12 @@ let ircReconnectTimer = null;
 
 function connectIrc() {
   if (ircSocket) return;
-  chatIntegrationTimeline.innerHTML = '';
-  chatIntegrationJumpBottomBtn.classList.add('hidden');
-  // 2026-08-09追加: 新規接続のたびに、前回セッション分の遡り中バッファが残っていればクリアする。
-  chatScrollLockBuffer = [];
-  updateChatScrollLockPendingBadge();
+  if (ircReconnectTimer) {
+    clearTimeout(ircReconnectTimer);
+    ircReconnectTimer = null;
+  }
   ircJoinedChannels.clear();
+  ircLastDataAt = Date.now();
   const nick = 'justinfan' + Math.floor(10000 + Math.random() * 89999);
   try {
     ircSocket = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
@@ -1972,14 +2045,16 @@ function connectIrc() {
     ircSocket.send(`NICK ${nick}`);
     syncIrcChannels();
   });
-  ircSocket.addEventListener('message', (event) => handleIrcData(event.data));
-  ircSocket.addEventListener('close', () => {
+  const socket = ircSocket;
+  socket.addEventListener('message', (event) => {
+    ircLastDataAt = Date.now();
+    handleIrcData(event.data);
+  });
+  socket.addEventListener('close', () => {
+    if (ircSocket !== socket) return; // 意図して切断した古い接続
     ircSocket = null;
     ircJoinedChannels.clear();
-    // パネルが時系列統合モードで開いたままなら再接続を試みる
-    if (chatIntegrationMode === 'timeline' && !chatIntegrationPanel.classList.contains('hidden')) {
-      ircReconnectTimer = setTimeout(connectIrc, 3000);
-    }
+    if (isChatSourceNeeded()) ircReconnectTimer = setTimeout(connectIrc, 3000);
   });
   ircSocket.addEventListener('error', () => {
     /* closeイベントで再接続処理するため、ここでは無視 */
@@ -1991,16 +2066,25 @@ function disconnectIrc() {
     clearTimeout(ircReconnectTimer);
     ircReconnectTimer = null;
   }
-  if (ircSocket) {
+  const socket = ircSocket;
+  ircSocket = null;
+  if (socket) {
     try {
-      ircSocket.close();
+      socket.close();
     } catch (_) {
       /* ignore */
     }
   }
-  ircSocket = null;
   ircJoinedChannels.clear();
 }
+
+// Twitchは約5分ごとにPINGを送ってくるため、それ以上無音なら接続が死んでいると見なして張り直す
+let ircLastDataAt = 0;
+setInterval(() => {
+  if (!ircSocket || Date.now() - ircLastDataAt < 6 * 60 * 1000) return;
+  disconnectIrc();
+  syncChatSources();
+}, 30000);
 
 /** 現在開いているチャンネル一覧に合わせてIRCのJOIN/PARTを同期する（Twitchチャンネルのみ対象） */
 async function syncIrcChannels() {
@@ -2038,8 +2122,13 @@ function handleIrcData(raw) {
         ircSocket.send('PONG :tmi.twitch.tv');
         return;
       }
+      if (/^(:\S+ )?RECONNECT/.test(line)) {
+        disconnectIrc();
+        syncChatSources();
+        return;
+      }
       const msg = parseIrcPrivmsg(line);
-      if (msg) appendTimelineMessage(msg);
+      if (msg) dispatchChatMessage(msg);
     });
 }
 
@@ -2078,7 +2167,8 @@ function parseIrcPrivmsg(line) {
 function escapeHtml(str) {
   const div = document.createElement('div');
   div.textContent = str;
-  return div.innerHTML;
+  // 属性値（alt="…"等）にも使うため、引用符も変換する
+  return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 /**
@@ -2438,7 +2528,7 @@ window.api.onChatScrollLockChanged((enabled) => {
 /** 「↓ 最新へ」ボタンの表示文言を更新する（遡り中に溜まっているメッセージ件数を添える）。 */
 function updateChatScrollLockPendingBadge() {
   const count = chatScrollLockBuffer.length;
-  chatIntegrationJumpBottomBtn.textContent = count > 0 ? `↓ 最新へ (${count}件)` : '↓ 最新へ';
+  chatIntegrationJumpBottomBtn.textContent = count > 0 ? `最新へ (${count}件)` : '最新へ';
 }
 
 /** 遡り中に溜めていたメッセージを、順番通りにまとめてDOMへ反映する。 */
@@ -2487,11 +2577,32 @@ function buildChannelFallbackIconDataUri(channel) {
  * まとめ反映）の両方から呼ばれる。スクロール位置の追従（scrollChatTimelineToBottom呼び出し）は
  * 呼び出し元の責務とし、ここでは行わない（flush時に1件ごとスクロールし直すと無駄が多いため）。
  */
-function renderTimelineMessageLine({ channel, username, message, color, emotesTag, platform }) {
+/** プラットフォームごとの本文を、スタンプ画像込みの安全なHTMLにする */
+function buildChatMessageHtml({ message, emotesTag, platform, parts }) {
+  if (platform === 'kick') return buildKickEmoteAwareMessageHtml(message);
+  if (platform === 'youtube' && parts) {
+    return parts
+      .map((p) =>
+        p.img
+          ? `<img class="chat-emote" src="${escapeHtml(p.img)}" alt="${escapeHtml(p.alt)}" title="${escapeHtml(p.alt)}">`
+          : escapeHtml(p.text)
+      )
+      .join('');
+  }
+  return buildEmoteAwareMessageHtml(message, emotesTag);
+}
+
+/** 受信したコメントを、全タブ統合とコメント流しのそれぞれへ渡す */
+function dispatchChatMessage(payload) {
+  if (isTimelineActive()) appendTimelineMessage(payload);
+  pushCommentFlow(payload);
+}
+
+function renderTimelineMessageLine(payload) {
+  const { channel, username, color } = payload;
   const line = document.createElement('div');
   line.className = 'chat-line';
-  const messageHtml =
-    platform === 'kick' ? buildKickEmoteAwareMessageHtml(message) : buildEmoteAwareMessageHtml(message, emotesTag);
+  const messageHtml = buildChatMessageHtml(payload);
   const channelLabel = escapeHtml(channel);
   const fallbackIconUri = buildChannelFallbackIconDataUri(channel);
   line.innerHTML = `<img class="chat-channel-icon" src="${
@@ -2588,140 +2699,25 @@ chatIntegrationTimeline.addEventListener('click', (event) => {
 
 // YouTube側は裏読み込み（youtubeChatScraperPreload.js）で拾ったメッセージがメインプロセス経由で届く。
 // Twitchのcolorタグに相当するものが無いため、YouTube発言と分かるよう固定色（赤系）にしている。
-window.api.onYoutubeChatMessage(({ channel, username, message }) => {
-  appendTimelineMessage({ channel, username, message, color: '#ff4d4d', platform: 'youtube' });
+window.api.onYoutubeChatMessage(({ channel, username, message, parts }) => {
+  dispatchChatMessage({ channel, username, message, parts, color: '#ff4d4d', platform: 'youtube' });
 });
 
-// ---- 時系列統合モードの実体: Kickチャット（Pusher WebSocket、匿名購読） ----
-// KickのライブチャットはPusherというホスト型WebSocketサービス経由。Twitch IRCと同じく
-// メインプロセスを経由せずここ（renderer）から直接接続する（WebSocketはCORSの制約を受けないため）。
-// 購読には数値のchatroom_idが必要で、チャンネル名からの解決だけはCORSを避けるため
-// メインプロセス側のNode https（window.api.resolveKickChatroomId）に任せている。
-// 既知の注意点: kick.com/api/v2/channels/{slug}はCloudflareのBot対策の影響を受けることがあり、
-// 実機でIDが解決できない場合はそのチャンネルの発言だけタイムラインに出ない（他機能には影響しない）。
-const KICK_PUSHER_WS_URL = 'wss://ws-us2.pusher.com/app/32cbd69e4b950bf97679?protocol=7&client=js&version=8.4.0-rc2&flash=false';
+// ---- 時系列統合モードの実体: Kickチャット ----
+// 受信はメインプロセス（kickLiveChat.js）が非表示の公式チャット画面を通して行い、ここへ届く。
+const KICK_DEFAULT_CHAT_COLOR = '#53fc18'; // 発言色が無い場合のKickブランドカラー
 
-let kickSocket = null;
-let kickReconnectTimer = null;
-const kickChannelToChatroomId = new Map(); // 小文字チャンネル名 -> chatroom_id
-const kickChatroomIdToChannel = new Map(); // chatroom_id -> 元のチャンネル名（表示用に大文字小文字を保つ）
+window.api.onKickChatMessage(({ channel, username, message, color }) => {
+  dispatchChatMessage({ channel, username, message, color: color || KICK_DEFAULT_CHAT_COLOR, platform: 'kick' });
+});
+window.api.onKickChatError(({ channel, error }) => {
+  setStatusBanner(`全タブ統合: Kick「${channel}」のチャットが取得できませんでした（${error}）`);
+});
 
-function connectKickPusher() {
-  if (kickSocket) return;
-  kickChannelToChatroomId.clear();
-  kickChatroomIdToChannel.clear();
-  try {
-    kickSocket = new WebSocket(KICK_PUSHER_WS_URL);
-  } catch (_) {
-    return;
-  }
-  kickSocket.addEventListener('open', () => {
-    // pusher:connection_established を待たずに購読要求を送っても実害は無いが、
-    // 一応イベント受信後にまとめて同期する（syncKickChatrooms側でsocket未OPENなら何もしないため安全）。
-    syncKickChatrooms();
-  });
-  kickSocket.addEventListener('message', (event) => handleKickPusherData(event.data));
-  kickSocket.addEventListener('close', () => {
-    kickSocket = null;
-    kickChannelToChatroomId.clear();
-    kickChatroomIdToChannel.clear();
-    if (chatIntegrationMode === 'timeline' && !chatIntegrationPanel.classList.contains('hidden')) {
-      kickReconnectTimer = setTimeout(connectKickPusher, 3000);
-    }
-  });
-  kickSocket.addEventListener('error', () => {
-    /* closeイベントで再接続処理するため、ここでは無視 */
-  });
-}
-
-function disconnectKickPusher() {
-  if (kickReconnectTimer) {
-    clearTimeout(kickReconnectTimer);
-    kickReconnectTimer = null;
-  }
-  if (kickSocket) {
-    try {
-      kickSocket.close();
-    } catch (_) {
-      /* ignore */
-    }
-  }
-  kickSocket = null;
-  kickChannelToChatroomId.clear();
-  kickChatroomIdToChannel.clear();
-}
-
-/** 現在開いているKickチャンネルに合わせて、Pusherチャンネルの購読/解除を同期する */
-async function syncKickChatrooms() {
-  if (!kickSocket || kickSocket.readyState !== WebSocket.OPEN) return;
+/** 現在開いているKickチャンネルに合わせて、チャットの取り込みを同期する */
+async function syncKickChatWatch() {
   const [channels, platforms] = await Promise.all([window.api.listChannels(), window.api.getChannelPlatforms()]);
-  const kickChannels = channels.filter((c) => platforms[c] === 'kick');
-  const wantedNames = new Set(kickChannels.map((c) => c.toLowerCase()));
-
-  // 無くなったチャンネルの購読解除
-  Array.from(kickChannelToChatroomId.keys()).forEach((lower) => {
-    if (!wantedNames.has(lower)) {
-      const id = kickChannelToChatroomId.get(lower);
-      try {
-        kickSocket.send(JSON.stringify({ event: 'pusher:unsubscribe', data: { channel: `chatrooms.${id}.v2` } }));
-      } catch (_) {
-        /* ignore */
-      }
-      kickChannelToChatroomId.delete(lower);
-      kickChatroomIdToChannel.delete(id);
-    }
-  });
-
-  // 新しく追加されたチャンネルの購読（chatroom_idの解決はメインプロセス経由）
-  await Promise.all(
-    kickChannels.map(async (name) => {
-      const lower = name.toLowerCase();
-      if (kickChannelToChatroomId.has(lower)) return;
-      const result = await window.api.resolveKickChatroomId(name);
-      if (!result || !result.ok) {
-        const detail = (result && result.error) || '不明なエラー';
-        console.error(`Kickチャンネル「${name}」のchatroom_id解決に失敗しました:`, detail);
-        setStatusBanner(`全タブ統合: Kick「${name}」のチャットが取得できませんでした（${detail}）`);
-        return;
-      }
-      // 解決の間に別チャンネルへ切り替わっている/ソケットが切れている可能性があるため再確認
-      if (!kickSocket || kickSocket.readyState !== WebSocket.OPEN) return;
-      kickChannelToChatroomId.set(lower, result.chatroomId);
-      kickChatroomIdToChannel.set(result.chatroomId, name);
-      kickSocket.send(
-        JSON.stringify({ event: 'pusher:subscribe', data: { auth: '', channel: `chatrooms.${result.chatroomId}.v2` } })
-      );
-    })
-  );
-}
-
-/** Kickのアイデンティティ色（identity.color、#RRGGBB）が無い場合のフォールバック（Kickブランドカラー） */
-const KICK_DEFAULT_CHAT_COLOR = '#53fc18';
-
-function handleKickPusherData(raw) {
-  let msg;
-  try {
-    msg = JSON.parse(raw);
-  } catch (_) {
-    return;
-  }
-  if (msg.event !== 'App\\Events\\ChatMessageEvent') return;
-  const chatroomMatch = /^chatrooms\.(\d+)\.v2$/.exec(msg.channel || '');
-  if (!chatroomMatch) return;
-  const channel = kickChatroomIdToChannel.get(Number(chatroomMatch[1]));
-  if (!channel) return;
-  let data;
-  try {
-    data = typeof msg.data === 'string' ? JSON.parse(msg.data) : msg.data;
-  } catch (_) {
-    return;
-  }
-  const sender = (data && data.sender) || {};
-  const username = sender.username || sender.slug || '?';
-  const color = (sender.identity && sender.identity.color) || KICK_DEFAULT_CHAT_COLOR;
-  const message = (data && data.content) || '';
-  if (!message) return;
-  appendTimelineMessage({ channel, username, message, color, platform: 'kick' });
+  await window.api.syncKickChatWatch(channels.filter((c) => platforms[c] === 'kick'));
 }
 
 // ---- タイル自由配置・自由リサイズ（ウィンドウマネージャー相当） ----
@@ -2731,9 +2727,7 @@ function handleKickPusherData(raw) {
 
 const layoutAutoArrangeBtn = document.getElementById('layout-auto-arrange-btn');
 
-layoutAutoArrangeBtn.addEventListener('click', async () => {
-  await window.api.autoArrangeTiles();
-});
+// クリック時の処理（整列パネルを開く）は side-tools.js 側
 
 // ---- レイアウトのURL共有 ----
 // 現在開いているチャンネル構成＋タイル配置（位置・サイズ・チャット表示有無）だけをURL化する。
@@ -2839,6 +2833,8 @@ const SIDE_PANEL_ELEMENTS = {
   emotes: emotesPanel,
   'chat-integration': chatIntegrationPanel,
   'layout-share': layoutSharePanel,
+  'comment-flow': document.getElementById('comment-flow-panel'),
+  arrange: document.getElementById('arrange-panel'),
   // 'unified-feed'（配信一覧）は独立BrowserWindow方式（createStreamCheckWindow）へ
   // 完全移行したため、openSidePanel系のスタック管理対象からは外れている。
   'drops-hub': dropsHubModal,
@@ -2945,6 +2941,13 @@ function closeTopmostPanelWithEscape() {
   if (!layoutSharePanel.classList.contains('hidden')) {
     layoutShareCloseBtn.click();
     return;
+  }
+  for (const id of ['comment-flow-close-btn', 'arrange-close-btn']) {
+    const btn = document.getElementById(id);
+    if (!btn.closest('.side-tool-panel').classList.contains('hidden')) {
+      btn.click();
+      return;
+    }
   }
   if (!emotesPanel.classList.contains('hidden')) {
     emotesCloseBtn.click();

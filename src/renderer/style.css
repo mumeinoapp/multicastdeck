@@ -244,8 +244,8 @@ body {
    チップ本体の幅もチップ名を固定幅にしたことで揃うため、常におよそ2列分の幅で収まる
    （幅を可変にしていた頃は空きスペースが右の操作ボタンとの間に生まれていたが、固定幅化で解消）。 */
 #channel-chips {
-  flex-shrink: 0;
-  width: 312px;
+  flex: 0 1 312px;
+  min-width: 132px; /* チップ1列分。これより縮むと×ボタンが隠れる */
   height: 100%;
   display: grid;
   grid-template-rows: repeat(2, minmax(0, 1fr));
@@ -280,17 +280,17 @@ body {
   background: linear-gradient(135deg, #6ea1ff 0%, #4de8ff 100%);
 }
 
-/* 操作ボタン群。2行×4列のグリッドで、HTML記載順に上段→下段の順に詰まる
+/* 操作ボタン群。2行×5列のグリッドで、HTML記載順に上段→下段の順に詰まる
    （上段=共有・Drops・スタンプ・チャット統合、下段=ザッピング・配信チェック・自動整列・設定。
    ドラッグ&ドロップで並び替え可能、renderer.js参照）。
    将来の有料機能はこの並びの右寄りに追加していく想定（無料機能を左、有料機能を右にする方針）。
-   列数はボタン総数(8個)÷2を切り上げた値に合わせている。ボタンの増減時はここも調整すること
+   列数はボタン総数(9個)÷2を切り上げた値に合わせている。ボタンの増減時はここも調整すること
    （固定2行を保つため、列数 = ceil(ボタン総数 / 2)。ここを更新し忘れると3行目にはみ出す）。 */
 #action-buttons {
   flex-shrink: 0;
   height: 100%;
   display: grid;
-  grid-template-columns: repeat(4, max-content);
+  grid-template-columns: repeat(5, max-content);
   grid-template-rows: repeat(2, minmax(0, 1fr));
   grid-auto-flow: row;
   align-content: start;
@@ -330,11 +330,6 @@ body {
 .action-btn.pro-btn.locked,
 .chat-integration-mode-switch button.locked {
   opacity: 0.6;
-}
-
-.action-btn.pro-btn.locked::before,
-.chat-integration-mode-switch button.locked::before {
-  content: '🔒 ';
 }
 
 /* 依頼#33: Pro機能を無料会員でも開けるようにしつつ、中身は丸ごとグレーアウト+
@@ -1060,6 +1055,7 @@ html.centered-modal .modal-content {
    （完全自作のdiv+JSトグルにはしない。checkedの状態管理・キーボード操作はcheckbox本来の
    ものをそのまま使える）。.checkbox-row(チェックボックス+ラベル、四角い見た目)とは別クラスの
    ため、既存の.modal-content .checkbox-row向けルールとは衝突しない。 */
+.side-tool-panel .switch-row,
 .modal-content .switch-row {
   display: flex;
   align-items: center;
@@ -1072,6 +1068,7 @@ html.centered-modal .modal-content {
 
 /* `.modal-content input { width: 100%; }` の詳細度に勝つよう明示的にサイズを固定する
    （checkbox-rowと同じ既知の落とし穴）。 */
+.side-tool-panel .switch-row input.switch-input,
 .modal-content .switch-row input.switch-input {
   appearance: none;
   -webkit-appearance: none;
@@ -1088,6 +1085,7 @@ html.centered-modal .modal-content {
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 
+.side-tool-panel .switch-row input.switch-input::after,
 .modal-content .switch-row input.switch-input::after {
   content: "";
   position: absolute;
@@ -1100,15 +1098,18 @@ html.centered-modal .modal-content {
   transition: transform 0.15s ease;
 }
 
+.side-tool-panel .switch-row input.switch-input:checked,
 .modal-content .switch-row input.switch-input:checked {
   background: linear-gradient(90deg, #4f8cff, #22d3ee);
   border-color: transparent;
 }
 
+.side-tool-panel .switch-row input.switch-input:checked::after,
 .modal-content .switch-row input.switch-input:checked::after {
   transform: translateX(16px);
 }
 
+.side-tool-panel .switch-row input.switch-input:focus-visible,
 .modal-content .switch-row input.switch-input:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.35);
@@ -1831,16 +1832,12 @@ html.centered-modal .modal-content {
 }
 
 #drops-auto-add-btn.locked::before {
-  content: '🔒 ';
+  content: '[Pro] ';
 }
 
 /* ---- タイル自由配置・自由リサイズ（ウィンドウマネージャー相当） ----
    実際のドラッグ移動／端リサイズは配信・チャットのBrowserView側（プリロード注入）で処理するため、
    枠やハンドルのCSSはここでは不要。 */
-
-#layout-auto-arrange-btn {
-  background: #3a3a45;
-}
 
 /* ---- 依頼#9: プラットフォーム選択プルダウンのオリジナルUI化（2026-08-07） ----
    channel-platform-select（チャンネル追加欄のTwitch/YouTube/Kick選択、index.html参照）限定。
@@ -1851,6 +1848,8 @@ html.centered-modal .modal-content {
    ※依頼#29/#30で対象を拡張済み（下記コメント参照）。 */
 #channel-platform-select,
 #comment-font-select,
+#comment-flow-mode,
+#comment-flow-area,
 #zapping-platform-select {
   appearance: none;
   -webkit-appearance: none;
@@ -1874,12 +1873,16 @@ html.centered-modal .modal-content {
 
 #channel-platform-select:hover,
 #comment-font-select:hover,
+#comment-flow-mode:hover,
+#comment-flow-area:hover,
 #zapping-platform-select:hover {
   border-color: var(--brand-blue);
 }
 
 #channel-platform-select:focus,
 #comment-font-select:focus,
+#comment-flow-mode:focus,
+#comment-flow-area:focus,
 #zapping-platform-select:focus {
   outline: none;
   border-color: var(--brand-cyan);
@@ -1977,4 +1980,42 @@ html.centered-modal .modal-content {
 #unified-feed-modal::-webkit-scrollbar-thumb:hover,
 #drops-hub-modal::-webkit-scrollbar-thumb:hover {
   background: linear-gradient(135deg, #6ea1ff 0%, #4de8ff 100%);
+}
+
+/* ---- コメント流し・自動整列のサイドパネル ---- */
+.side-tool-panel {
+  position: fixed;
+  top: var(--header-height);
+  right: 0;
+  bottom: 0;
+  width: 340px;
+  background: #1f1f23;
+  border-left: 1px solid #303038;
+  z-index: 900;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.side-tool-panel.hidden { display: none; }
+.side-tool-panel .panel-header h3 { margin: 0; }
+.side-tool-panel h4 { margin: 12px 0 6px; }
+.side-tool-panel input[type="range"],
+.side-tool-panel select { width: 100%; }
+.side-tool-panel .group { margin-top: 10px; }
+.side-tool-panel .group input[type="text"] { flex: 1; min-width: 0; }
+.side-tool-panel input[type="range"] { accent-color: #9147ff; }
+.side-tool-value { float: right; font-weight: normal; color: #aaa; }
+.side-tool-list { display: flex; flex-direction: column; gap: 6px; }
+.side-tool-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.side-tool-row .side-tool-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-tool-buttons { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+
+/* 全タブ統合: ブラウザ側の自動位置調整が追従スクロールと干渉しないようにする */
+.chat-integration-timeline { overflow-anchor: none; outline: none; }
+
+/* 狭いウィンドウ（最小幅1000px）でも、音量ボタンが画面外へ出ないように詰める */
+@media (max-width: 1250px) {
+  #control-bar { gap: 8px; padding-left: 8px; padding-right: 8px; }
+  #channel-input { width: 120px; }
+  .action-btn { padding: 4px 6px; font-size: 12px; }
+  #action-buttons { gap: 4px; }
 }
