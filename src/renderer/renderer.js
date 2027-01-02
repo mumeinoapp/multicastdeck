@@ -1588,6 +1588,8 @@ const VOLUME_MIXER_FLOATING_ID = 'volume-mixer';
 
 function setupVolumeMixerDropdown(btn) {
   let floatOpen = false;
+  let tab = 'volume'; // 'volume' = 今の音量 / 'raid' = レイド中の音量
+  let shownAt = '';
   // ミュート解除時に直前の音量へ戻すため、クライアント側でチャンネル名ごとに覚えておく
   const lastNonZeroVolumeByChannel = {};
 
@@ -1600,13 +1602,14 @@ function setupVolumeMixerDropdown(btn) {
   closeVolumeMixerDropdown = closeDropdown;
 
   // ボタン直下・右端揃えで表示する矩形をビューポート基準（BrowserViewのbounds座標系と同じ）で
-  // 計算する。幅は旧CSSのwidth:190pxを踏襲、高さは行数に応じて可変（旧max-height:260pxを踏襲）。
+  // 計算する。高さは開いた時の目安で、描画後にfloating-dropdown側が実際の高さを報告して直す。
   function computeRect(rowCount) {
     const rect = btn.getBoundingClientRect();
     const ROW_HEIGHT = 30; // floating-dropdown.css .volume-row のpadding込み実測相当
-    const width = 190;
+    const TAB_HEIGHT = 30;
+    const width = 240;
     // +2は枠線の分。足りないと行が収まっていてもスクロールバーが出る
-    const height = Math.min(260, Math.max(ROW_HEIGHT, rowCount * ROW_HEIGHT) + 2);
+    const height = TAB_HEIGHT + Math.max(ROW_HEIGHT, rowCount * ROW_HEIGHT) + 2;
     return {
       x: Math.max(0, rect.right - width),
       y: rect.bottom + 2,
@@ -1616,20 +1619,32 @@ function setupVolumeMixerDropdown(btn) {
   }
 
   async function render() {
-    const [channels, volumeMap] = await Promise.all([window.api.listChannels(), window.api.getChannelVolumes()]);
+    const [channels, volumeMap, duck] = await Promise.all([window.api.listChannels(), window.api.getChannelVolumes(), window.api.getRaidDuck()]);
     const rows = channels.map((name) => {
-      const volume = name in volumeMap ? volumeMap[name] : 100;
-      if (volume > 0) lastNonZeroVolumeByChannel[name] = volume;
+      // レイドで下げている間は、実際に鳴っている音量を出す（保存値を出すと、触った瞬間に大きくなる）
+      const saved = name in volumeMap ? volumeMap[name] : 100;
+      const volume = Object.hasOwn(duck.current, name) ? duck.current[name] : saved;
+      // 消音の解除で戻す先は、下げた値ではなく保存している音量
+      if (saved > 0) lastNonZeroVolumeByChannel[name] = saved;
       return { name, volume, muted: volume === 0 };
     });
     const rect = computeRect(rows.length || 1);
+    const at = `${rect.x},${rect.y}`;
     if (!floatOpen) {
       floatOpen = true;
       window.api.floatingDropdown.open(VOLUME_MIXER_FLOATING_ID, rect);
-    } else {
+    } else if (at !== shownAt) {
       window.api.floatingDropdown.setRect(VOLUME_MIXER_FLOATING_ID, rect);
     }
-    window.api.floatingDropdown.setContent(VOLUME_MIXER_FLOATING_ID, { rows, empty: !channels.length });
+    shownAt = at;
+    // 「レイド中」の行は、開いている配信をチャンネルチップの並び順で出す
+    const raidRows = channels.map((name) => ({ name, level: Object.hasOwn(duck.levels, name) ? duck.levels[name] : duck.master }));
+    window.api.floatingDropdown.setContent(VOLUME_MIXER_FLOATING_ID, {
+      tab,
+      rows,
+      empty: !channels.length,
+      raid: { enabled: duck.enabled, trigger: duck.trigger, master: duck.master, rows: raidRows, connected: duck.connected, phase: duck.phase, active: duck.active },
+    });
   }
 
   // ドロップダウン形式：ボタンを押すたびに開閉をトグルする（専用の閉じるボタンは持たない）
@@ -1658,11 +1673,31 @@ function setupVolumeMixerDropdown(btn) {
     },
     // floating-dropdown側からのミュート切替/音量変更イベント処理（main.js側のIPC中継経由で届く）。
     async handleEvent(evt) {
-      if (evt.type === 'toggle-mute') {
+      if (evt.type === 'tab') {
+        tab = evt.value === 'raid' ? 'raid' : 'volume';
+        render();
+      } else if (evt.type === 'raid-enabled') {
+        await window.api.setRaidDuck({ enabled: !!evt.value });
+        render();
+      } else if (evt.type === 'raid-trigger') {
+        await window.api.setRaidDuck({ trigger: evt.value });
+        render();
+      } else if (evt.type === 'raid-master') {
+        // ドラッグ中はrender()しない（つまみが戻るのを防ぐ。表示はfloating-dropdown側で更新する）
+        await window.api.setRaidDuck({ master: evt.value });
+      } else if (evt.type === 'raid-level') {
+        await window.api.setRaidDuck({ channel: evt.value.name, level: evt.value.value });
+      } else if (evt.type === 'raid-help') {
+        window.api.appMenu.openExternal('https://github.com/mumeinoapp/exfiloverlay/releases/latest');
+      } else if (evt.type === 'toggle-mute') {
         const name = evt.value;
-        const current = (await window.api.getChannelVolumes())[name] ?? 100;
-        const next = current > 0 ? 0 : lastNonZeroVolumeByChannel[name] || 100;
-        await window.api.setChannelVolume(name, next);
+        const saved = (await window.api.getChannelVolumes())[name] ?? 100;
+        const duck = await window.api.getRaidDuck();
+        const current = Object.hasOwn(duck.current, name) ? duck.current[name] : saved;
+        const next = current > 0 ? 0 : lastNonZeroVolumeByChannel[name] || saved || 100;
+        // レイド中の解除は下げた音量で鳴らす（下げた後が0%の配信は、解除したら元の音量で鳴らす）
+        const level = Object.hasOwn(duck.levels, name) ? duck.levels[name] : duck.master;
+        await window.api.setChannelVolume(name, next, next > 0 && duck.active && level > 0);
         render();
       } else if (evt.type === 'set-volume') {
         const { name, value } = evt.value;
@@ -1685,6 +1720,16 @@ window.api.floatingDropdown.onEvent((evt) => {
 function refreshVolumeMixerIfOpen() {
   volumeMixer.refreshIfOpen();
 }
+
+// レイドの合図で音量を下げている間は、「音量」ボタンの色を変えて分かるようにする
+async function showRaidDuckState() {
+  const duck = await window.api.getRaidDuck();
+  volumeMixerBtn.classList.toggle('ducking', duck.active);
+  volumeMixerBtn.title = duck.active ? 'レイド中のため音量を下げています' : '配信ごとの音量調整';
+  refreshVolumeMixerIfOpen();
+}
+window.api.onRaidDuckChanged(showRaidDuckState);
+showRaidDuckState();
 
 // ---- チャット統合パネル（タブ切替 / 時系列統合） ----
 // 「タブ」モードは、選択中の1チャンネル分だけTwitch公式埋め込みチャットのBrowserViewを

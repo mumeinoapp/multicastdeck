@@ -2,6 +2,7 @@
 
 const { app, BrowserWindow, BrowserView, ipcMain, screen, Menu, shell, session, dialog } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
@@ -11,6 +12,7 @@ const { watchKickChat } = require('./kickLiveChat');
 const { computeFittedRects, assignSavedRects } = require('./layoutArrange');
 const { createCommentFlowWindow } = require('./commentFlowWindow');
 const { claimDrops, closeDropsClaimWindows } = require('./dropsClaim');
+const { createRaidDuck, patchSettings, DEFAULTS: RAID_DUCK_DEFAULTS } = require('./raidDuck');
 const { autoUpdater } = require('electron-updater');
 
 // GitHub Releases（mumeinoapp/multicastdeck）を参照するアップデート確認機能。
@@ -107,6 +109,8 @@ const store = new Store({
     // 個々のチャンネル名ではなく「ザッピングタイル」という実体に対する音量として別キーで永続化し、
     // 切替のたびに新チャンネルへ再適用する（アプリ再起動後、次にザッピングを開始した時にも復元される）。
     zappingVolume: 100,
+    // レイド中の音量ダウン（ExfilOverlay連携）。{ enabled, trigger: 'raid'|'loading', master, levels: { [channelName]: 0-100 } }
+    raidDuck: RAID_DUCK_DEFAULTS,
     inputHistories: {}, // { [historyKey]: string[] } 入力欄の上下キー履歴（チャンネル名・Drops対象ゲーム名など）
     dropsAutoDefaultMaxTiles: 3, // Drops自動追加/削除「上限」入力欄の初期値（最後に使った値を記憶する）
     // { [channelName]: { source: 'drops'|'tune-in', game: string|null } } 自動追加されたチャンネルの記録（永続化用）。
@@ -1862,7 +1866,10 @@ function addChannel(channelName, opts = {}) {
   streamView.webContents.on('dom-ready', () => sendEdgeConfig(channelName));
   // ページ再読み込み（parentDomain変更等）のたびに<video>要素は作り直されるため、
   // dom-readyのたびに保存済みの音量を再適用する
-  streamView.webContents.on('dom-ready', () => applyChannelVolume(channelName));
+  streamView.webContents.on('dom-ready', () => {
+    raidDuck.reloaded(channelName);
+    applyChannelVolume(channelName);
+  });
   chatView.webContents.on('dom-ready', () => sendEdgeConfig(channelName));
   forwardEscapeKey(streamView.webContents);
   forwardEscapeKey(chatView.webContents);
@@ -2047,6 +2054,7 @@ function removeChannel(channelName) {
   scheduleWebContentsDestroy(entry.streamView.webContents);
   scheduleWebContentsDestroy(entry.chatView.webContents);
   streamViews.delete(channelName);
+  raidDuck.forget(channelName);
   commentFlow.scheduleSync();
   notifyRenderer('tile:bar-remove', channelName);
   // 削除したチャンネルがアクティブタイル情報帯（activeInfoBarView）の対象だった場合は、
@@ -2476,11 +2484,13 @@ function getChannelVolume(channelName) {
   return channelName in volumes ? volumes[channelName] : 100;
 }
 
-/** 保存済みの音量を実際のBrowserViewに反映する。ページ再読み込み後の<video>要素にも効くよう dom-ready 毎に呼ぶ想定。 */
-function applyChannelVolume(channelName) {
+/**
+ * 音量を実際のBrowserViewに反映する。ページ再読み込み後の<video>要素にも効くよう dom-ready 毎に呼ぶ想定。
+ * 省略時は保存済みの音量（レイド中の音量ダウンが効いている間は、下げた音量）。
+ */
+function applyChannelVolume(channelName, volume = raidDuck.volumeFor(channelName), { keepMuted = false } = {}) {
   const entry = streamViews.get(channelName);
   if (!entry) return;
-  const volume = getChannelVolume(channelName);
   try {
     entry.streamView.webContents.setAudioMuted(volume === 0);
   } catch (_) {
@@ -2499,7 +2509,7 @@ function applyChannelVolume(channelName) {
             f.contentWindow.postMessage(JSON.stringify({ event: 'command', func: func, args: args || [] }), '*');
           }
           send('setVolume', [${volume}]);
-          send(${volume === 0 ? "'mute'" : "'unMute'"}, []);
+          ${keepMuted ? '' : `send(${volume === 0 ? "'mute'" : "'unMute'"}, []);`}
         })();`
       )
       .catch(() => {
@@ -2519,8 +2529,24 @@ function applyChannelVolume(channelName) {
         function apply(v) { try { v.volume = vol; } catch (_) {} }
         document.querySelectorAll('video').forEach(apply);
         window.__mcdChatVolume = vol;
+        // アプリが音量を当て直したら、下の見張りもやり直す
+        window.__mcdUserTouched = false;
+        window.__mcdVolumeFixes = 0;
         if (!window.__mcdVolumeObserverInstalled) {
           window.__mcdVolumeObserverInstalled = true;
+          // Twitchのプレイヤーは読み込み直後に、当てた音量を自分の設定(未設定なら50%)で上書きする。
+          // 利用者がこの画面を操作するまでは、書き換えられたら当て直す（上限を置き、取り合いを続けない）
+          ['pointerdown', 'keydown', 'wheel'].forEach(function (type) {
+            window.addEventListener(type, function (e) { if (e.isTrusted) window.__mcdUserTouched = true; }, { capture: true, passive: true });
+          });
+          document.addEventListener('volumechange', function (e) {
+            var v = e.target;
+            if (v.tagName !== 'VIDEO') return;
+            if (window.__mcdUserTouched || window.__mcdVolumeFixes >= 20) return;
+            if (Math.abs(v.volume - window.__mcdChatVolume) < 0.005) return;
+            window.__mcdVolumeFixes++;
+            v.volume = window.__mcdChatVolume;
+          }, true);
           var observer = new MutationObserver(function (mutations) {
             mutations.forEach(function (m) {
               m.addedNodes && m.addedNodes.forEach(function (node) {
@@ -2547,6 +2573,58 @@ function applyChannelVolume(channelName) {
     .catch(() => {
       /* ページ未ロード時などは無視 */
     });
+}
+
+// ---- レイド中の音量ダウン（ExfilOverlay連携）。判断は raidDuck.js ----
+let raidDuckSettings = patchSettings(store.get('raidDuck'), {});
+
+/** プレイヤーの今の音量(0-100)。消音中は 'muted'、まだ読めない時は null */
+async function readPlayerVolume(channelName) {
+  const entry = streamViews.get(channelName);
+  if (!entry) return null;
+  try {
+    const youtube = entry.platform === 'youtube';
+    const main = entry.streamView.webContents.mainFrame;
+    const frame = youtube ? main.framesInSubtree.find((f) => f.url.includes('youtube.com/embed/')) : main;
+    if (!frame) return null;
+    const script = youtube
+      ? "(function(){var p=document.getElementById('movie_player');if(!p||!p.getVolume)return null;return p.isMuted()?'muted':p.getVolume();})()"
+      // このアプリが音量を当てる前の値は読まない（読み込み中の初期値を「元の音量」にしない）
+      : "(function(){var v=document.querySelector('video');if(!v||!window.__mcdVolumeObserverInstalled)return null;return v.muted?'muted':Math.round(v.volume*100);})()";
+    return await Promise.race([frame.executeJavaScript(script), new Promise((r) => setTimeout(() => r(null), 1500))]);
+  } catch (_) {
+    return null;
+  }
+}
+
+const raidDuck = createRaidDuck({
+  getSettings: () => raidDuckSettings,
+  listChannels: () => Array.from(streamViews.keys()),
+  getVolume: getChannelVolume,
+  readVolume: readPlayerVolume,
+  applyVolume: applyChannelVolume,
+  onChange: () => notifyRenderer('raid-duck:changed'),
+});
+
+/** 1秒ごとに ExfilOverlay の合図ファイルを読む（機能がONの時だけ） */
+let raidDuckPolling = false;
+async function pollRaidSignal() {
+  if (raidDuckPolling || !raidDuckSettings.enabled) return;
+  raidDuckPolling = true;
+  try {
+    let text;
+    try {
+      text = await fs.promises.readFile(path.join(app.getPath('appData'), 'tarkov-pve-overlay', 'raid-signal.json'), 'utf8');
+    } catch (err) {
+      if (err.code === 'ENOENT') text = null; // ExfilOverlayが動いていない
+    }
+    await raidDuck.signal(text);
+    await raidDuck.tick();
+  } catch (err) {
+    console.error('[raid-duck]', err.message);
+  } finally {
+    raidDuckPolling = false;
+  }
 }
 
 /** ユーザーがチップのスライダーを操作した時に呼ばれる。永続化＋即時反映を行う。 */
@@ -6977,9 +7055,22 @@ ipcMain.handle('chat-scroll-lock:set', (_e, value) => {
 // チャンネル毎の個別音量調整
 ipcMain.handle('channels:get-volumes', () => store.get('channelVolumes'));
 
-ipcMain.handle('channels:set-volume', (_e, { channel, volume }) => {
+ipcMain.handle('channels:set-volume', (_e, { channel, volume, unmute }) => {
+  if (unmute) raidDuck.userUnmute(channel, volume); // 消音の解除は、下げた状態に戻すだけ
+  else raidDuck.userSet(channel); // レイド中に手で変えた配信は、そのレイドの間は下げない
   setChannelVolume(channel, volume);
   return true;
+});
+
+ipcMain.handle('raid-duck:get', () => raidDuck.state());
+
+ipcMain.handle('raid-duck:set', async (_e, patch) => {
+  raidDuckSettings = patchSettings(raidDuckSettings, patch);
+  store.set('raidDuck', raidDuckSettings);
+  if (patch && patch.master !== undefined) raidDuck.levelsChanged(null);
+  else if (patch && typeof patch.channel === 'string') raidDuck.levelsChanged(patch.channel);
+  else await raidDuck.refresh(); // ON/OFFや下げる時の変更
+  return raidDuck.state();
 });
 
 // HTMLオーバーレイ（設定/スタンプ/注記など）表示中はBrowserViewを一時的に外す
@@ -7109,7 +7200,11 @@ ipcMain.handle('app-menu:relayout', () => {
 
 ipcMain.handle('app-menu:open-external', (_e, url) => {
   // ヘルプメニューからの固定リンクのみを許可し、任意のURLを開けないようにする。
-  const allowed = ['https://dev.twitch.tv/console/apps', 'https://kick.com/settings/developer'];
+  const allowed = [
+    'https://dev.twitch.tv/console/apps',
+    'https://kick.com/settings/developer',
+    'https://github.com/mumeinoapp/exfiloverlay/releases/latest',
+  ];
   if (allowed.includes(url)) shell.openExternal(url);
 });
 
@@ -7837,6 +7932,7 @@ app.whenReady().then(() => {
   setTimeout(runEnabledDropsClaims, 30000);
   setInterval(runEnabledDropsClaims, DROPS_CLAIM_INTERVAL_MS);
   syncAutoTuneInWatcherState();
+  setInterval(pollRaidSignal, 1000);
   startStreamStartNotificationWatcher(); // 通知タブ刷新（2026-08-09）: 対象チャンネルの有無に関わらず常時起動
   startKickFollowedNotificationWatcher(); // 通知タブ刷新（2026-08-09）: Kickフォロー中チャンネルの配信開始検知（3分間隔）
 

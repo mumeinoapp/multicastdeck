@@ -172,7 +172,10 @@ contextBridge.exposeInMainWorld('api', {
   pushActiveInfoBarContent: (payload) => ipcRenderer.send('active-info-bar:push-content', payload),
 
   getChannelVolumes: () => ipcRenderer.invoke('channels:get-volumes'),
-  setChannelVolume: (channel, volume) => ipcRenderer.invoke('channels:set-volume', { channel, volume }),
+  setChannelVolume: (channel, volume, unmute) => ipcRenderer.invoke('channels:set-volume', { channel, volume, unmute }),
+  getRaidDuck: () => ipcRenderer.invoke('raid-duck:get'),
+  setRaidDuck: (patch) => ipcRenderer.invoke('raid-duck:set', patch),
+  onRaidDuckChanged: (cb) => ipcRenderer.on('raid-duck:changed', () => cb()),
 
   getInputHistory: (key) => ipcRenderer.invoke('history:get', key),
   addInputHistory: (key, value) => ipcRenderer.invoke('history:add', { key, value }),

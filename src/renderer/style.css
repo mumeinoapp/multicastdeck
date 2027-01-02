@@ -2019,3 +2019,9 @@ html.centered-modal .modal-content {
   .action-btn { padding: 4px 6px; font-size: 12px; }
   #action-buttons { gap: 4px; }
 }
+
+/* レイドの合図で音量を下げている間の「音量」ボタン */
+#volume-mixer-btn.ducking {
+  color: #ffb020;
+  box-shadow: inset 0 0 0 1px #ffb020;
+}

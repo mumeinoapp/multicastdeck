@@ -272,7 +272,7 @@ body {
 
 .volume-row .volume-row-name {
   font-size: 11px;
-  width: 52px;
+  width: 80px;
   flex-shrink: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -291,4 +291,118 @@ body {
   padding: 10px 8px;
   font-size: 12px;
   color: #adadb8;
+}
+
+/* 音量ミキサーのタブと、レイド中の音量（ExfilOverlay連携） */
+.mixer-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 3px 3px 0;
+}
+
+.mixer-tabs button {
+  flex: 1;
+  padding: 4px 0;
+  font-size: 11px;
+  color: #adadb8;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.mixer-tabs button.on {
+  color: #efeff1;
+  border-bottom-color: #9147ff;
+}
+
+.raid-toggle,
+.raid-trigger,
+.raid-trigger label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.raid-toggle {
+  padding: 8px 8px 4px;
+  font-size: 12px;
+  color: #efeff1;
+  cursor: pointer;
+}
+
+.raid-trigger {
+  padding: 2px 8px 6px;
+  font-size: 11px;
+  color: #adadb8;
+  flex-wrap: wrap;
+}
+
+.raid-trigger input {
+  margin: 0;
+}
+
+.raid-status {
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #adadb8;
+}
+
+.raid-status.active {
+  color: #ffb020;
+}
+
+.raid-row {
+  padding: 3px 8px;
+}
+
+.raid-row.master {
+  border-top: 1px solid #3a3a42;
+  border-bottom: 1px solid #3a3a42;
+}
+
+.raid-row-name {
+  font-size: 11px;
+  color: #efeff1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.raid-row-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.raid-row-line input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: #9147ff;
+  cursor: pointer;
+}
+
+.raid-row-value {
+  width: 34px;
+  text-align: right;
+  font-size: 11px;
+  color: #efeff1;
+}
+
+.raid-note {
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #adadb8;
+}
+
+.raid-link {
+  margin: 0 8px 8px;
+  padding: 4px 10px;
+  font-size: 11px;
+  color: #efeff1;
+  background: #3a3a44;
+  border: 1px solid #4a4a54;
+  border-radius: 4px;
+  cursor: pointer;
 }

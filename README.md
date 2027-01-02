@@ -25,6 +25,10 @@ npm start
 
 配信サイトごとの対応状況には差があります（YouTube・Kickは一部機能が非公式の方法で実現されているため、公式側の仕様変更で動かなくなる可能性があります）。詳しい対応範囲・既知の制約はアプリ内メニューバーの「使い方 / 注記」から確認できます。
 
+### レイド中の音量ダウン（ExfilOverlay 連携、無料）
+
+「音量」→「レイド中」をONにすると、[ExfilOverlay](https://github.com/mumeinoapp/exfiloverlay/releases/latest) が書く合図（`%APPDATA%\tarkov-pve-overlay\raid-signal.json`）を1秒ごとに読み、タルコフPvEのレイドの間だけ開いている配信の音量を下げる。下げた後の音量は「元の音量」と「設定した音量」の小さい方で、保存している音量は書き換えない。判断は `src/raidDuck.js`（テストは `node --test test/raidDuck.test.js`）。
+
 ## Pro会員向け機能（有料）
 
 以下の機能はメニューバーの「会員登録」から加入できるPro会員向けです。

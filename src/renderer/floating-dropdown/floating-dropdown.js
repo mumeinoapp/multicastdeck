@@ -237,7 +237,7 @@ function renderAppMenuRows(root, rows) {
 // メインウィンドウ→（notify）→main→（setContent再送）→こちら、という一往復の間に
 // ドラッグ中のつまみがカクつく／戻る現象を避ける。ミュートアイコンの見た目切り替えは
 // 応答性を優先し、mainへの往復を待たずこちら側でローカルに即時反映する。
-let volumeMixerRowKey = '';
+let volumeMixerKey = '';
 
 function mountVolumeMixer() {
   const root = document.getElementById('volume-mixer-root');
@@ -245,39 +245,158 @@ function mountVolumeMixer() {
 
   window.floatingApi.onContent((payload) => {
     if (!payload || payload.id !== 'volume-mixer') return;
-    renderVolumeMixerRows(root, payload.rows || [], !!payload.empty);
+    renderVolumeMixer(root, payload);
   });
 }
 
-function renderVolumeMixerRows(root, rows, empty) {
-  const key = rows.map((r) => r.name).join('');
+function make(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
-  if (empty || rows.length === 0) {
-    volumeMixerRowKey = '';
-    root.innerHTML = '';
-    const note = document.createElement('div');
-    note.className = 'volume-mixer-empty';
-    note.textContent = '配信がありません';
-    root.appendChild(note);
-    return;
-  }
+const tellMixer = (type, value) => window.floatingApi.notify('volume-mixer', type, value);
 
-  if (key !== volumeMixerRowKey) {
-    // チャンネル構成が変わった場合のみDOMを作り直す
-    volumeMixerRowKey = key;
+// タブ「音量」「レイド中」と中身。集合が変わらない間はDOMを作り直さず値だけ更新する
+function renderVolumeMixer(root, payload) {
+  const tab = payload.tab === 'raid' ? 'raid' : 'volume';
+  const rows = payload.rows || [];
+  const raid = payload.raid || {};
+  const key = JSON.stringify([tab, rows.map((r) => r.name), tab === 'raid' && raid.enabled]);
+
+  if (key !== volumeMixerKey) {
+    volumeMixerKey = key;
     root.innerHTML = '';
-    rows.forEach((row) => {
-      root.appendChild(buildVolumeRow(row));
+    const body = make('div', 'mixer-body');
+    const tabs = make('div', 'mixer-tabs');
+    [['volume', '音量'], ['raid', 'レイド中']].forEach(([id, label]) => {
+      const button = make('button', id === tab ? 'on' : '', label);
+      button.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        tellMixer('tab', id);
+      });
+      tabs.appendChild(button);
     });
+    body.appendChild(tabs);
+    if (tab === 'raid') buildRaidPanel(body, raid);
+    else {
+      body.appendChild(make('div', 'raid-note mixer-ducking', 'レイド中のため下げています'));
+      if (rows.length === 0) body.appendChild(make('div', 'volume-mixer-empty', '配信がありません'));
+      else rows.forEach((row) => body.appendChild(buildVolumeRow(row)));
+    }
+    root.appendChild(body);
+  }
+
+  if (tab === 'raid') updateRaidPanel(root, raid);
+  else {
+    const notice = root.querySelector('.mixer-ducking');
+    // レイドの開始・終了で実際の音量が変わるので、つまみのフォーカスを外して必ず表示に反映する
+    if (notice.classList.contains('hidden') === raid.active) document.activeElement?.blur();
+    notice.classList.toggle('hidden', !raid.active);
+    const rowEls = root.querySelectorAll('.volume-row');
+    rows.forEach((row, index) => {
+      if (rowEls[index]) updateVolumeRow(rowEls[index], row);
+    });
+  }
+  window.floatingApi.reportContentHeight('volume-mixer', Math.min(root.querySelector('.mixer-body').offsetHeight + 2, 480));
+}
+
+// 名前（上）＋つまみと％（下）の1組
+function buildRaidSlider(name, onInput) {
+  const row = make('div', 'raid-row');
+  const head = make('div', 'raid-row-name', name);
+  const line = make('div', 'raid-row-line');
+  const slider = make('input');
+  slider.type = 'range';
+  slider.min = '0';
+  slider.max = '100';
+  const value = make('span', 'raid-row-value');
+  slider.addEventListener('input', () => {
+    value.textContent = `${slider.value}%`;
+    onInput(Number(slider.value));
+  });
+  // マウス操作が終わったら、次の更新を受け取れるようにする（キーボード操作ではフォーカスを保つ）
+  slider.addEventListener('pointerup', () => slider.blur());
+  line.append(slider, value);
+  row.append(head, line);
+  return row;
+}
+
+function setRaidSlider(row, level) {
+  const slider = row.querySelector('input');
+  if (document.activeElement === slider) return;
+  slider.value = String(level);
+  row.querySelector('.raid-row-value').textContent = `${level}%`;
+}
+
+function buildRaidPanel(body, raid) {
+  const toggle = make('label', 'raid-toggle');
+  const box = make('input');
+  box.type = 'checkbox';
+  box.checked = !!raid.enabled;
+  box.addEventListener('change', () => tellMixer('raid-enabled', box.checked));
+  toggle.append(box, make('span', '', 'レイド中は音量を下げる'));
+  body.appendChild(toggle);
+
+  if (!raid.enabled) {
+    body.appendChild(make('div', 'raid-note', 'ExfilOverlay（非公式のタルコフPvE支援アプリ）を起動していると、レイドの間だけ配信の音量を下げ、終わったら戻します。'));
+    const help = make('button', 'raid-link', 'ExfilOverlayを入手');
+    help.addEventListener('click', () => tellMixer('raid-help'));
+    body.appendChild(help);
     return;
   }
 
-  // チャンネル構成が同じ場合は既存の行の値だけ更新する（ドラッグ中のカクつき防止）
-  const rowEls = root.querySelectorAll('.volume-row');
-  rows.forEach((row, index) => {
-    const rowEl = rowEls[index];
-    if (!rowEl) return;
-    updateVolumeRow(rowEl, row);
+  body.appendChild(make('div', 'raid-status'));
+
+  const trigger = make('div', 'raid-trigger');
+  trigger.appendChild(make('span', '', '下げる時:'));
+  [['raid', 'レイド開始'], ['loading', '読み込み開始']].forEach(([id, label]) => {
+    const option = make('label');
+    const radio = make('input');
+    radio.type = 'radio';
+    radio.name = 'raid-trigger';
+    radio.value = id;
+    radio.addEventListener('change', () => tellMixer('raid-trigger', id));
+    option.append(radio, make('span', '', label));
+    trigger.appendChild(option);
+  });
+  body.appendChild(trigger);
+
+  const master = buildRaidSlider('すべて', (value) => {
+    body.querySelectorAll('.raid-row.channel').forEach((row) => {
+      row.querySelector('input').value = String(value);
+      row.querySelector('.raid-row-value').textContent = `${value}%`;
+    });
+    tellMixer('raid-master', value);
+  });
+  master.classList.add('master');
+  body.appendChild(master);
+
+  if ((raid.rows || []).length === 0) body.appendChild(make('div', 'volume-mixer-empty', '配信がありません'));
+  (raid.rows || []).forEach((item) => {
+    const row = buildRaidSlider(item.name, (value) => tellMixer('raid-level', { name: item.name, value }));
+    row.classList.add('channel');
+    body.appendChild(row);
+  });
+
+  body.appendChild(make('div', 'raid-note', '下げた後の音量です。今の音量の方が小さい配信は上げません。レイド中に「音量」で変えた配信は、この画面のつまみを動かすまで下げ直しません（「音量」で消音を解除した時は、下げた音量に戻ります）。'));
+}
+
+function updateRaidPanel(root, raid) {
+  if (!raid.enabled) return;
+  const status = !raid.connected ? 'ExfilOverlayが見つかりません（起動してください）'
+    : raid.active ? '下げています'
+    : raid.phase === 'loading' ? 'マップ読み込み中' : '接続中（レイド外）';
+  const line = root.querySelector('.raid-status');
+  line.textContent = status;
+  line.classList.toggle('active', !!raid.active);
+  root.querySelectorAll('input[name="raid-trigger"]').forEach((radio) => {
+    radio.checked = radio.value === raid.trigger;
+  });
+  setRaidSlider(root.querySelector('.raid-row.master'), raid.master);
+  root.querySelectorAll('.raid-row.channel').forEach((row, index) => {
+    if (raid.rows[index]) setRaidSlider(row, raid.rows[index].level);
   });
 }
 
@@ -308,6 +427,9 @@ function buildVolumeRow(row) {
       value: Number(slider.value),
     });
   });
+
+  // 操作が終わったら、次の更新（レイドで下がった・戻った）を受け取れるようにする
+  slider.addEventListener('pointerup', () => slider.blur());
 
   rowEl.appendChild(icon);
   rowEl.appendChild(name);
