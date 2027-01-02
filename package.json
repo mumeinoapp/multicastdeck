@@ -1,8 +1,8 @@
 {
   "name": "multicastdeck",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Twitch/YouTube/Kick マルチストリーム＋チャット統合＋Drops自動化デスクトップアプリ「MultiCastDeck」",
-  "author": "yato",
+  "author": "Kagamiyato",
   "main": "src/main.js",
   "private": true,
   "scripts": {
@@ -26,7 +26,7 @@
   "build": {
     "appId": "com.mumeinoapp.multicastdeck",
     "productName": "MultiCastDeck",
-    "copyright": "Copyright © 2026 yato",
+    "copyright": "Copyright © 2026 Kagamiyato",
     "files": [
       "src/**/*",
       "package.json"
